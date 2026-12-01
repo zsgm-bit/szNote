@@ -5,7 +5,9 @@ services:
     container_name: sznote
     restart: unless-stopped
     ports:
-      - "9720:9720"                     # 宿主机端口:容器内端口（对外端口改左边这一侧）
+      # 默认只监听回环地址：仓库内的 config.json 是匿名开发配置，直接暴露公网等于无鉴权开放。
+      # 公网部署前务必先设 password_hash / allow_anonymous=false，再把左侧改成 "0.0.0.0:9720"。
+      - "127.0.0.1:9720:9720"            # 宿主机地址:宿主机端口:容器内端口
     environment:
       - TZ=Asia/Shanghai
       # 所有参数都在 config.json 里配置（端口/密码/上限/有效期/限速…）。

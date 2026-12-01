@@ -42,10 +42,16 @@
 
 ### 方式一：Docker（推荐）
 
+> ⚠️ **公网部署必做**：仓库内的 `config.json` 是 `allow_anonymous: true` 的开发配置，
+> `docker-compose.yml` 默认只映射 `127.0.0.1:9720`，防止一键部署后互联网任何人可无密码读写。
+> 对外提供服务前必须：① 用 `./sznote -hash '密码'` 生成哈希填入 `server.password_hash`；
+> ② 设 `security.allow_anonymous: false`；③ 确认需要后再把 compose 端口改为 `0.0.0.0:9720:9720`
+> 并前置 HTTPS 反代（反代须透传 `Host` 头，否则同源校验会拒绝写操作）。
+
 ```bash
 # 1. 先按需修改 config.json（密码 / 上限 / 限速 / 有效期）
 #    不确定各字段含义？对照 config.example.json（带逐项注释）
-# 2. 启动
+# 2. 启动（默认仅本机可访问）
 docker compose up -d --build
 ```
 
@@ -307,8 +313,10 @@ docker run -d --name sznote -p 9720:9720 \
 
 - **鉴权与会话**：站点密码支持明文或 PBKDF2 哈希；会话存服务端，退出登录 / 重启即吊销；空闲超时自动登出（默认 30 分钟，`session_idle_minutes` 可调）；Cookie 带 `HttpOnly + SameSite=Strict`，HTTPS 下自动加 `Secure`
 - **启动安全检查**：监听所有网卡但未设密码时拒绝启动，除非显式 `allow_anonymous: true`（仅限可信内网）
-- **限速**：每 IP 全局令牌桶（默认 50 req/s）+ 登录失败锁定（经 `trusted_proxies` 反代取真实 IP）
-- **上传策略**：禁止 html / svg / php 等主动内容格式并做内容嗅探；单笔记总大小配额（`max_note_total_mb`）
+- **限速**：每 IP 全局令牌桶（默认 50 req/s）+ 登录失败锁定（经 `trusted_proxies` 反代取真实 IP）；站点登录与单笔记密码的失败计数**相互隔离**，猜某条笔记的密码不会锁死同一 IP 的全站登录
+- **CSRF 防护**：所有写操作（POST/PUT/DELETE）校验 `Origin` / `Sec-Fetch-Site`，拒绝跨站发起的状态变更；curl / CLI 不带这些头，保持兼容；反向代理须透传 `Host` 头
+- **上传策略**：禁止 html / svg / php 等主动内容格式并做内容嗅探；单笔记总大小配额（`max_note_total_mb`）统计整棵笔记目录（正文 + 附件 + `history/`），仅按精确路径排除双写在途文件，上传 `.tmp` 等后缀的附件同样计入
+- **写入一致性**：正文与 meta 双写带 fsync 备份 + 事务标记，同步失败立即回滚、硬崩溃由启动对账统一处理（密码切换走同一路径）
 - **响应头**：全站 CSP（禁外链脚本 / 禁被 iframe 嵌套 / 禁表单外发）+ `Referrer-Policy: no-referrer`；副作用是笔记 Markdown 里的外链图片不在预览中显示（仅本站附件与 `data:` 图片可内嵌）
 - **渲染净化**：DOMPurify 禁用 `form/input/style` 等标签与 `action/style` 属性，防同源钓鱼
 - **附件服务**：`CSP: sandbox` + `nosniff`，SVG 一律强制下载；HTTP 超时配置防 Slowloris

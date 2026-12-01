@@ -776,47 +776,19 @@ func recoverPendingWrites() {
 	}
 }
 
-// persistNote 原子写入正文并合并更新 meta（调用方需已持有 writeMu）。
-// ttlHours/plain 非 nil 即合并写入，避免覆盖另一项设置；无论是否携带，
-// 每次成功写入正文都 Rev+1 并落盘 meta——软锁版本号只认「正文变更」这一件事。
-// 双写顺序：meta.tmp/正文.tmp/旧正文备份/事务标记（均 fsync）→ 正文 rename
-// → meta rename → 清标记。同步失败立即回滚；进程崩溃由启动对账兜底。
-func persistNote(slug string, content []byte, ttlHours *int, plain *bool) error {
-	c := cfg()
-	dir := noteDir(slug)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	// 旧正文用于失败/崩溃回滚：目录可能尚未创建（新笔记首次保存），读不到 = 无旧正文
-	var prev []byte
-	hadPrev := true
-	if b, err := os.ReadFile(notePath(slug)); err != nil {
-		hadPrev = false
-	} else {
-		prev = b
-	}
-	m, _ := loadMeta(slug)
-	oldRev := m.Rev
-	if ttlHours != nil {
-		m.TTLHours = *ttlHours
-	}
-	if plain != nil {
-		m.Plain = *plain
-	}
-	if m.TTLHours == 0 { // 还没设过有效期：落成全局默认，避免 0 被当成无效值
-		m.TTLHours = int(c.ttl.Hours())
-	}
-	m.Rev++
-	mb, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
+// writeNoteAndMetaTx 在 writeMu 内原子提交「正文 + meta」双写（安全审计 P3：
+// 密码切换与正文保存都走这一条路径，硬崩溃窗口统一由 recoverPendingWrites 对账）。
+// newBody 为最终落盘字节（受保护笔记已加密），mb 为含递增后 Rev 的新 meta JSON；
+// oldRev / hadPrev / prev 描述写入前状态，供同步失败回滚与启动对账使用。
+// 顺序：meta.tmp + 正文.tmp + 旧正文备份 + 事务标记（均 fsync）→ rename 正文
+// → rename meta → 清标记。任何同步失败都立即回滚，不让正文与 meta 停留在不一致状态。
+func writeNoteAndMetaTx(slug string, newBody, mb []byte, oldRev uint64, hadPrev bool, prev []byte) error {
 	metaTmp := metaPath(slug) + ".tmp"
 	if err := writeFileSync(metaTmp, mb); err != nil {
 		return err
 	}
 	tmp := notePath(slug) + ".tmp"
-	if err := writeFileSync(tmp, content); err != nil {
+	if err := writeFileSync(tmp, newBody); err != nil {
 		_ = os.Remove(metaTmp)
 		return err
 	}
@@ -862,6 +834,44 @@ func persistNote(slug string, content []byte, ttlHours *int, plain *bool) error 
 	}
 	clearRevJournal(slug)
 	return nil
+}
+
+// persistNote 原子写入正文并合并更新 meta（调用方需已持有 writeMu）。
+// ttlHours/plain 非 nil 即合并写入，避免覆盖另一项设置；无论是否携带，
+// 每次成功写入正文都 Rev+1 并落盘 meta——软锁版本号只认「正文变更」这一件事。
+// 双写顺序：meta.tmp/正文.tmp/旧正文备份/事务标记（均 fsync）→ 正文 rename
+// → meta rename → 清标记。同步失败立即回滚；进程崩溃由启动对账兜底。
+func persistNote(slug string, content []byte, ttlHours *int, plain *bool) error {
+	c := cfg()
+	dir := noteDir(slug)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// 旧正文用于失败/崩溃回滚：目录可能尚未创建（新笔记首次保存），读不到 = 无旧正文
+	var prev []byte
+	hadPrev := true
+	if b, err := os.ReadFile(notePath(slug)); err != nil {
+		hadPrev = false
+	} else {
+		prev = b
+	}
+	m, _ := loadMeta(slug)
+	oldRev := m.Rev
+	if ttlHours != nil {
+		m.TTLHours = *ttlHours
+	}
+	if plain != nil {
+		m.Plain = *plain
+	}
+	if m.TTLHours == 0 { // 还没设过有效期：落成全局默认，避免 0 被当成无效值
+		m.TTLHours = int(c.ttl.Hours())
+	}
+	m.Rev++
+	mb, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return writeNoteAndMetaTx(slug, content, mb, oldRev, hadPrev, prev)
 }
 
 // writeFileSync 写文件并 fsync 落盘（供密码切换的事务化写入用，减小崩溃窗口）
@@ -1029,14 +1039,20 @@ func saveNoteRaw(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "slug": slug, "bytes": len(content), "rev": m.Rev})
 }
 
-// noteTreeSize 笔记目录整棵树的文件总大小（跳过 .tmp 在途文件），失败按已统计部分返回
-func noteTreeSize(dir string) int64 {
+// noteTreeSize 笔记目录整棵树的文件总大小（正文 + 附件 + history），失败按已统计部分返回。
+// 只按【精确路径】排除正文双写的在途文件与事务标记——绝不能按后缀排除：
+// files/ 下用户上传的 a.tmp / b.rvbackup 等附件是真实数据，同样必须计入配额，
+// 否则上传 .tmp 后缀即可无限落盘、绕过 max_note_total_mb 造成磁盘耗尽（安全审计 P2）。
+func noteTreeSize(slug string) int64 {
+	skip := map[string]bool{
+		notePath(slug) + ".tmp": true, // 正文写入临时文件
+		metaPath(slug) + ".tmp": true, // meta 写入临时文件
+		revPendingPath(slug):    true, // 双写事务标记（启动对账会清理）
+		revBackupPath(slug):     true, // 双写旧正文备份
+	}
 	var sum int64
-	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		// .tmp 是在途文件；.rvpend/.rvbackup 是短命事务标记，正常路径已清理，
-		// 残留时启动对账也会清掉，不计入配额
-		if err != nil || d.IsDir() || strings.HasSuffix(p, ".tmp") ||
-			strings.HasSuffix(p, ".rvpend") || strings.HasSuffix(p, ".rvbackup") {
+	_ = filepath.WalkDir(noteDir(slug), func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || skip[filepath.Clean(p)] {
 			return nil
 		}
 		if fi, ierr := d.Info(); ierr == nil {
@@ -1122,7 +1138,7 @@ func upload(w http.ResponseWriter, r *http.Request) {
 	// 否则每次重传同名文件都会白得一份额度，配额可被逐步突破。
 	var total int64
 	if c.maxNoteTotal > 0 {
-		total = noteTreeSize(noteDir(slug))
+		total = noteTreeSize(slug)
 		if total+hdr.Size > c.maxNoteTotal {
 			fail(w, http.StatusRequestEntityTooLarge,
 				fmt.Sprintf("附件总大小超过上限（%d MB）", c.maxNoteTotal>>20))
@@ -1640,21 +1656,22 @@ func checkNoteToken(slug, pwdHash, tok string) bool {
 
 // noteAuth 单笔记密码校验：受保护笔记要求请求头 X-Note-Password。
 // 返回 (password, protected, ok)；ok=false 时已写好 401/429 响应。
-// 失败尝试与站点登录共用一份 failIP 锁定计数，防在线爆破。
+// 失败尝试按「笔记 + IP」独立计数（与站点登录隔离），防在线爆破且不会误锁全站。
 func noteAuth(w http.ResponseWriter, r *http.Request, slug string) (password string, protected bool, ok bool) {
 	m, _ := loadMeta(slug)
 	if m.PwdHash == "" {
 		return "", false, true
 	}
 	ip := clientIP(r)
-	if loginLocked(ip) {
+	key := noteLockKey(slug, ip)
+	if loginLocked(key) {
 		w.Header().Set("Retry-After", strconv.Itoa(cfg().lockMinutes*60))
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "尝试次数过多，请稍后再试"})
 		return "", true, false
 	}
 	pw := r.Header.Get("X-Note-Password")
 	if !verifyHash(pw, m.PwdHash) {
-		recordLoginFail(ip)
+		recordLoginFail(key)
 		log.Printf("note /%s: wrong note password from %s", slug, ip)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"protected": true,
@@ -1662,7 +1679,7 @@ func noteAuth(w http.ResponseWriter, r *http.Request, slug string) (password str
 		})
 		return "", true, false
 	}
-	clearLoginFails(ip) // 密码验证成功即重置失败计数（与登录一致）
+	clearLoginFails(key) // 密码验证成功即重置该笔记的失败计数（与登录一致）
 	return pw, true, true
 }
 
@@ -1773,9 +1790,46 @@ func validSession(r *http.Request) bool {
 	return true
 }
 
-// requireAuth 包一层站点密码校验（未设密码时直接放行）
+// sameOriginOK 拒绝浏览器跨站发起的状态变更（CSRF，安全审计 P2）。
+// 现代浏览器跨站 POST/PUT/DELETE 必带 Origin 或 Sec-Fetch-Site: cross-site；
+// curl / CLI 不带这些头，命令行的 text/plain 写入仍保持兼容。
+// 只读 GET 不受限（附件 <img src> 等跨站引用仍需可用）。
+func sameOriginOK(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+	default:
+		return true
+	}
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return false
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		u, err := url.Parse(o)
+		if err != nil || u.Scheme == "" || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
+// requireSameOrigin 给不经 requireAuth 的公开变更端点（login/logout）加同一层 CSRF 防护
+func requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !sameOriginOK(r) {
+			fail(w, http.StatusForbidden, "已拒绝跨站请求")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// requireAuth 包一层站点密码校验 + 同源检查（未设密码时仍做同源检查）
 func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !sameOriginOK(r) {
+			fail(w, http.StatusForbidden, "已拒绝跨站请求")
+			return
+		}
 		if !cfg().authOn || validSession(r) {
 			next(w, r)
 			return
@@ -1783,6 +1837,12 @@ func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		fail(w, http.StatusUnauthorized, "需要访问密码")
 	}
 }
+
+// 失败计数按用途隔离：站点登录与单笔记密码互不牵连。
+// 否则针对某条笔记的密码爆破会锁死同一 IP 的整个站点登录
+// （NAT / 反向代理后多个用户共享出口 IP 时影响面尤其大，安全审计 P2）。
+func siteLockKey(ip string) string       { return "site|" + ip }
+func noteLockKey(slug, ip string) string { return "note|" + slug + "|" + ip }
 
 func loginLocked(ip string) bool {
 	failMu.Lock()
@@ -1830,19 +1890,20 @@ func login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if loginLocked(ip) {
-		w.Header().Set("Retry-After", strconv.Itoa(c.lockMinutes*60))
+	key := siteLockKey(ip)
+	if loginLocked(key) {
+		w.Header().Set("Retry-After", strconv.Itoa(cfg().lockMinutes*60))
 		fail(w, http.StatusTooManyRequests,
 			fmt.Sprintf("尝试次数过多，请 %d 分钟后再试", c.lockMinutes))
 		return
 	}
 	if !checkPassword(body.Password) {
-		recordLoginFail(ip)
+		recordLoginFail(key)
 		log.Printf("login failed: %s", ip)
 		fail(w, http.StatusUnauthorized, "密码错误")
 		return
 	}
-	clearLoginFails(ip)
+	clearLoginFails(key)
 	token, err := newSessionToken(time.Duration(c.sessionDays) * 24 * time.Hour)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "会话生成失败")
@@ -1866,7 +1927,7 @@ func login(w http.ResponseWriter, r *http.Request) {
 // POST /api/{slug}/password —— 单笔记密码管理 {"action":"set"|"remove","password":"..","current":".."}
 // set：新密码 4–128 位；已设密码的笔记必须带正确的 current（正文旧密钥解密 → 新密钥重加密）。
 // remove：必须带正确 current，正文解密还原明文并清除 meta 里的 pwd_hash。
-// 失败尝试与站点登录共用 failIP 锁定计数。
+// 失败尝试按「笔记 + IP」独立计数，与站点登录隔离（安全审计 P2）。
 func setNotePassword(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	if !validSlug(slug) {
@@ -1888,7 +1949,8 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if loginLocked(ip) {
+	key := noteLockKey(slug, ip)
+	if loginLocked(key) {
 		w.Header().Set("Retry-After", strconv.Itoa(cfg().lockMinutes*60))
 		fail(w, http.StatusTooManyRequests,
 			fmt.Sprintf("尝试次数过多，请 %d 分钟后再试", cfg().lockMinutes))
@@ -1905,7 +1967,7 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 
 	// 受保护笔记：两种操作都必须先验证当前密码
 	if protected && !verifyHash(body.Current, m.PwdHash) {
-		recordLoginFail(ip)
+		recordLoginFail(key)
 		log.Printf("note /%s: wrong current password (%s) from %s", slug, body.Action, ip)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"protected": true, "error": "当前密码错误"})
 		return
@@ -1930,25 +1992,11 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 事务化写入（评审 P1-2）：先写 meta.tmp（fsync）→ rename 正文 → rename meta；
-	// 任一步失败即中止，meta rename 失败时回滚正文，杜绝
-	// 「正文已换新密钥、meta 哈希还是旧的」这种永久不可读的不一致状态。
-	rollback := func() {
-		if !hadBody {
-			if err := os.Remove(notePath(slug)); err != nil {
-				log.Printf("note /%s: CRITICAL rollback remove failed: %v", slug, err)
-			}
-			return
-		}
-		tmp := notePath(slug) + ".tmp"
-		if err := writeFileSync(tmp, origBody); err != nil {
-			log.Printf("note /%s: CRITICAL rollback write failed: %v", slug, err)
-			return
-		}
-		if err := os.Rename(tmp, notePath(slug)); err != nil {
-			log.Printf("note /%s: CRITICAL rollback rename failed: %v", slug, err)
-		}
-	}
+	// 安全审计 P3：密码切换原先使用自有事务，硬崩溃在两次 rename 之间时
+	// 正文已换密钥、meta 仍是旧哈希且无标记可对账 → 单条笔记永久不可读。
+	// 现在与正文保存统一走 writeNoteAndMetaTx（同一套 fsync 备份 + 事务标记），
+	// 由 recoverPendingWrites 在启动时一并对账。oldRev 必须在改动 m 之前记录。
+	oldRev := m.Rev
 
 	if body.Action == "set" {
 		if len(body.Password) < 4 || len(body.Password) > 128 {
@@ -1980,26 +2028,11 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusInternalServerError, "写入失败")
 			return
 		}
-		metaTmp := metaPath(slug) + ".tmp"
-		if err := writeFileSync(metaTmp, mb); err != nil {
-			fail(w, http.StatusInternalServerError, "写入失败")
-			return
-		}
-		tmp := notePath(slug) + ".tmp"
-		if err := writeFileSync(tmp, blob); err != nil {
-			fail(w, http.StatusInternalServerError, "写入失败")
-			return
-		}
-		if err := os.Rename(tmp, notePath(slug)); err != nil {
-			fail(w, http.StatusInternalServerError, "写入失败")
-			return
-		}
-		if err := os.Rename(metaTmp, metaPath(slug)); err != nil {
-			rollback() // 正文已是新密文但 meta 还是旧哈希 → 立即回滚正文
+		if err := writeNoteAndMetaTx(slug, blob, mb, oldRev, hadBody, origBody); err != nil {
 			fail(w, http.StatusInternalServerError, "写入失败（已回滚，请重试）")
 			return
 		}
-		clearLoginFails(ip)
+		clearLoginFails(key)
 		reencryptHistory(slug, body.Current, true, body.Password) // 历史快照随新密码重加密（best-effort）
 		log.Printf("note /%s: password set (body %d bytes)", slug, len(plain))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pwd": true, "rev": m.Rev})
@@ -2021,28 +2054,24 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "写入失败")
 		return
 	}
-	metaTmp := metaPath(slug) + ".tmp"
-	if err := writeFileSync(metaTmp, mb); err != nil {
-		fail(w, http.StatusInternalServerError, "写入失败")
-		return
-	}
 	if hadBody {
-		tmp := notePath(slug) + ".tmp"
-		if err := writeFileSync(tmp, plain); err != nil {
+		if err := writeNoteAndMetaTx(slug, plain, mb, oldRev, true, origBody); err != nil {
+			fail(w, http.StatusInternalServerError, "写入失败（已回滚，请重试）")
+			return
+		}
+	} else {
+		// 极端情况：受保护笔记没有正文文件（只有 meta）——只需原子换 meta
+		metaTmp := metaPath(slug) + ".tmp"
+		if err := writeFileSync(metaTmp, mb); err != nil {
 			fail(w, http.StatusInternalServerError, "写入失败")
 			return
 		}
-		if err := os.Rename(tmp, notePath(slug)); err != nil {
+		if err := os.Rename(metaTmp, metaPath(slug)); err != nil {
 			fail(w, http.StatusInternalServerError, "写入失败")
 			return
 		}
 	}
-	if err := os.Rename(metaTmp, metaPath(slug)); err != nil {
-		rollback() // 正文已还原明文但 meta 还标着受保护 → 立即回滚正文
-		fail(w, http.StatusInternalServerError, "写入失败（已回滚，请重试）")
-		return
-	}
-	clearLoginFails(ip)
+	clearLoginFails(key)
 	reencryptHistory(slug, body.Current, false, "") // 历史快照随解除保护还原明文（best-effort）
 	log.Printf("note /%s: password removed", slug)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pwd": false, "rev": m.Rev})
@@ -3435,8 +3464,8 @@ func main() {
 		http.ServeFileFS(w, r, staticFS, "static/"+p)
 	})
 	mux.HandleFunc("GET /api/health", health)
-	mux.HandleFunc("POST /api/login", login)
-	mux.HandleFunc("POST /api/logout", logout)
+	mux.HandleFunc("POST /api/login", requireSameOrigin(login))
+	mux.HandleFunc("POST /api/logout", requireSameOrigin(logout))
 	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
 		if cfg().authOn && !checkSession(r) {
 			fail(w, http.StatusUnauthorized, "需要访问密码")
