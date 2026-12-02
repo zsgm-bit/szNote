@@ -94,6 +94,16 @@ type fileConfig struct {
 		RateRPS          int      `json:"rate_rps"`        // 每 IP 全局请求速率上限（req/s），0=内置默认 50
 		AllowAnonymous   bool     `json:"allow_anonymous"` // 显式接受"无密码匿名访问"风险
 	} `json:"security"`
+	Logging struct {
+		Enabled     bool   `json:"enabled"`       // 关闭后只保留 stderr，零文件写入
+		Dir         string `json:"dir"`           // 空 = <data_dir>/logs；可指向独立的 logs 挂载
+		SystemMaxMB int    `json:"system_max_mb"` // 系统日志单文件大小上限
+		SystemKeep  int    `json:"system_keep"`   // 系统日志保留份数
+		AuditMaxMB  int    `json:"audit_max_mb"`  // 操作日志单文件大小上限
+		AuditKeep   int    `json:"audit_keep"`    // 操作日志保留份数
+		AuditReads  bool   `json:"audit_reads"`   // 记录正文/附件读取（合规访问留痕，日志量上升）
+		FlushMS     int    `json:"flush_ms"`      // 后台批量落盘周期
+	} `json:"logging"`
 }
 
 var (
@@ -220,6 +230,15 @@ func defaultConfig() fileConfig {
 	cfg.Security.TrustedProxies = []string{"127.0.0.1", "::1"} // 默认只信任本机反代
 	cfg.Security.RateRPS = 50
 	cfg.Security.AllowAnonymous = false
+	// 日志：默认开启、落在 <data_dir>/logs，两类日志合计上限约 44MB
+	cfg.Logging.Enabled = true
+	cfg.Logging.Dir = ""
+	cfg.Logging.SystemMaxMB = 4
+	cfg.Logging.SystemKeep = 3
+	cfg.Logging.AuditMaxMB = 8
+	cfg.Logging.AuditKeep = 4
+	cfg.Logging.AuditReads = false
+	cfg.Logging.FlushMS = 500
 	return cfg
 }
 
@@ -384,6 +403,10 @@ func loadConfig(initial bool) bool {
 	// 热加载时解析失败不覆盖旧配置；启动时没有旧配置可保，照常落默认值
 	if !parseOK && !initial {
 		return false
+	}
+	// 日志配置只在启动时装配：日志文件句柄不随 config.json 热加载重开
+	if initial {
+		applyLogSettings(fc)
 	}
 	hot.Store(h)
 	return true
@@ -1185,7 +1208,6 @@ func upload(w http.ResponseWriter, r *http.Request) {
 	}
 	touch(slug)
 
-	log.Printf("upload: /%s -> %s", slug, final)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"name": final,
 		"url":  "/f/" + slug + "/" + final,
@@ -1920,7 +1942,6 @@ func login(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   cfg().sessionDays * 24 * 3600,
 	})
-	log.Printf("login ok: %s", ip)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2034,7 +2055,6 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 		}
 		clearLoginFails(key)
 		reencryptHistory(slug, body.Current, true, body.Password) // 历史快照随新密码重加密（best-effort）
-		log.Printf("note /%s: password set (body %d bytes)", slug, len(plain))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pwd": true, "rev": m.Rev})
 		return
 	}
@@ -2073,7 +2093,6 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	clearLoginFails(key)
 	reencryptHistory(slug, body.Current, false, "") // 历史快照随解除保护还原明文（best-effort）
-	log.Printf("note /%s: password removed", slug)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pwd": false, "rev": m.Rev})
 }
 
@@ -2673,7 +2692,6 @@ func trInit(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "创建中转会话失败")
 		return
 	}
-	log.Printf("transfer: created %s (%s, %d bytes)", code, name, body.Size)
 	writeJSON(w, http.StatusOK, map[string]any{"code": code, "chunk": trChunkSize, "offset": int64(0)})
 }
 
@@ -2843,7 +2861,6 @@ func trComplete(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "保存失败")
 		return
 	}
-	log.Printf("transfer: ready %s (%s, %d bytes, expires in %v)", m.Code, m.Name, m.Size, c.trExpire)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "code": m.Code, "expires": m.Expires})
 }
 
@@ -2928,7 +2945,6 @@ func trDelete(w http.ResponseWriter, r *http.Request) {
 	_ = os.Remove(trBinPath(code))
 	_ = os.Remove(trMetaPath(code))
 	trCodeLocks.Delete(code) // 释放 per-code 锁条目，防 map 随 code 数量无界增长
-	log.Printf("transfer: deleted %s (by user)", code)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -3410,7 +3426,26 @@ func main() {
 		return
 	}
 
+	// sznote -verify-audit [日志目录]：离线校验操作日志的 HMAC 哈希链是否被删改
+	if len(os.Args) > 1 && os.Args[1] == "-verify-audit" {
+		dir := ""
+		if len(os.Args) > 2 {
+			dir = os.Args[2]
+		} else {
+			loadConfig(true) // 从 config.json / 环境变量推导日志目录
+			dir = effectiveLogDir()
+		}
+		n, files, err := verifyAuditLog(dir)
+		if err != nil {
+			fmt.Printf("audit verification FAILED: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("audit chain OK: %d record(s) in %d file(s), dir=%s\n", n, files, dir)
+		return
+	}
+
 	loadConfig(true)
+	initLogging() // 系统日志 / 操作日志两条独立通道；失败自动降级为 stderr
 	start := cfg()
 
 	// 启动安全检查：监听全部网卡却不设密码时，必须显式声明接受匿名访问
@@ -3528,16 +3563,19 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           securityHeaders(gzipMiddleware(rateLimit(mux))),
+		Handler:           securityHeaders(gzipMiddleware(auditMiddleware(rateLimit(mux)))),
 		ReadHeaderTimeout: 10 * time.Second, // 防 Slowloris
 		ReadTimeout:       10 * time.Minute, // 覆盖大文件慢速上传
 		WriteTimeout:      0,                // 大文件限速下载可能很慢，交给 IdleTimeout
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
-	if err := srv.ListenAndServe(); err != nil {
+	installSignalHandler(srv)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		stopAudit()
 		log.Fatal(err)
 	}
+	stopAudit() // 正常退出也排空队列，不丢最后一批审计记录
 }
 
 // configWatcher 每 3 秒检查一次 config.json 是否变化，变化则重新加载。

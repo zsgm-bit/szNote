@@ -25,6 +25,7 @@
 - **有效期 1 / 3 / 5 / 7 天**：按笔记选择，以最后一次查看 / 保存 / 上传为记账起点，到期整文件夹删除（服务端白名单校验）
 - **整包导出 zip**：正文 + 全部附件一键打包
 - **多人并发软锁**：保存携带 `rev` 版本号（乐观锁），笔记被他人修改后保存返回 409，前端弹冲突窗口让用户显式选择「以我的版本覆盖 / 加载服务器版本」，杜绝静默覆盖；被强制覆盖的旧正文自动快照进 `history/`（保留最近 10 份，受保护笔记同样加密且随改密重加密），可通过 history 接口找回
+- **日志与审计**：系统日志（运行状态 / 异常）与操作日志（登录、保存、改密、附件、导出、互传）**分开落盘**；操作日志是结构化 JSONL + HMAC 哈希链，`sznote -verify-audit` 可离线校验是否被删改；异步批量写入不阻塞请求、按大小轮转，默认磁盘占用上限约 44MB，见「日志与审计」
 - **附件管理**：缩略图、悬停看完整文件名、一键下载、同名文件自动加序号（单附件默认 10MB）
 - **文件互传**：顶栏「互传」打开面板，点选或把文件拖入即上传，完成后直接出现在文件列表（每 5 秒自动刷新），对方可下载或撤回；服务器纯中转（不解包、不运行内容），分块上传 + 断点续传，全局上行 / 下行限速独立可配，进度条 + 实时速度；默认仅 `.zip`（白名单可配）、单文件 50MB、完成后保留 24 小时自动清理
 - **下载限速**：默认每连接 100 KB/s，兼容 Range 断点续传；另有每 IP 全局请求限速防扫描
@@ -55,7 +56,8 @@
 docker compose up -d --build
 ```
 
-访问 `http://localhost:9720`。
+访问 `http://localhost:9720`。日志写在宿主机 `./logs/`（`system.log` 与 `audit.log` 分开），
+该目录随 compose 一起挂载，容器重建不丢；详见「日志与审计」。
 
 ### 方式二：单二进制
 
@@ -76,6 +78,7 @@ sznote_windows_amd64.exe
 
 二进制读取**当前工作目录下的 `config.json`**，所以配置文件要和二进制放在同一目录；
 也可以用 `SZN_CONFIG=/path/to/config.json` 指定任意路径。
+日志默认写到 `./data/logs/`，想独立存放就设 `SZN_LOG_DIR=/var/log/sznote`（目录需可写）。
 
 > 只想在本机或完全可信的内网免密试跑：把 `config.json` 里 `security.allow_anonymous` 改成 `true`。
 > 否则未设密码时服务会**拒绝启动**（安全默认，防止默认开放实例被公网扫到）。
@@ -107,7 +110,7 @@ make run                             # 构建并运行
 
 升级或重新部署时，先 `cp config.example.json config.json` 再改，避免漏掉新版本新增的字段。
 所有参数集中在 `config.json` 里。**支持热加载**：保存后约 3 秒内生效（日志会输出 `config reloaded`）；
-`port` 和 `data_dir` 两项不支持热加载，改后需重启。
+`port`、`data_dir` 与整个 `logging` 段不支持热加载（文件句柄不重开），改后需重启。
 Docker 部署时该文件以只读方式挂载进容器（`./config.json:/app/config.json`），**改配置不用重新构建镜像**。
 
 ```json
@@ -116,7 +119,8 @@ Docker 部署时该文件以只读方式挂载进容器（`./config.json:/app/co
   "storage":  { "data_dir": "./data", "max_note_mb": 5, "max_file_mb": 10, "inline_preview_kb": 512, "max_note_total_mb": 200 },
   "transfer": { "enabled": true, "max_file_mb": 50, "up_kbps": 100, "down_kbps": 100, "expire_hours": 24, "max_storage_mb": 500, "ext_whitelist": [".zip"] },
   "policy":   { "default_ttl_hours": 24, "rate_kbps": 100 },
-  "security": { "max_login_attempts": 5, "lock_minutes": 10, "trusted_proxies": ["127.0.0.1", "::1"], "rate_rps": 50, "allow_anonymous": false }
+  "security": { "max_login_attempts": 5, "lock_minutes": 10, "trusted_proxies": ["127.0.0.1", "::1"], "rate_rps": 50, "allow_anonymous": false },
+  "logging":  { "enabled": true, "dir": "", "system_max_mb": 4, "system_keep": 3, "audit_max_mb": 8, "audit_keep": 4, "audit_reads": false, "flush_ms": 500 }
 }
 ```
 
@@ -146,6 +150,12 @@ Docker 部署时该文件以只读方式挂载进容器（`./config.json:/app/co
 | `security.trusted_proxies` | `["127.0.0.1","::1"]` | 可信反向代理 IP/CIDR：命中才解析 `X-Forwarded-For`（取真实客户端 IP 计数限速） |
 | `security.rate_rps` | `50` | 每 IP 全局请求速率上限 (req/s)，防扫描与资源耗尽 |
 | `security.allow_anonymous` | `false` | **显式接受"无密码匿名访问"风险**；不设密码又不开启此项时服务拒绝启动 |
+| `logging.enabled` | `true` | 文件日志总开关；`false` 时只保留 stderr，零文件写入 |
+| `logging.dir` | 空 | 日志目录；空 = `<data_dir>/logs`，compose 部署默认由 `SZN_LOG_DIR` 指向独立的 `/app/logs` |
+| `logging.system_max_mb` / `system_keep` | `4` / `3` | 系统日志单文件大小与保留份数 |
+| `logging.audit_max_mb` / `audit_keep` | `8` / `4` | 操作日志单文件大小与保留份数；两者相乘即磁盘硬上限 |
+| `logging.audit_reads` | `false` | 是否记录正文 / 附件 / 页面**读取**；合规要求访问留痕时置 `true`（日志量上升） |
+| `logging.flush_ms` | `500` | 操作日志后台批量落盘周期（毫秒），越大数据越省 I/O、退出时最多丢一个周期 |
 
 > **安全默认值**：不设置密码（`password` / `password_hash` 均为空）且未显式声明
 > `allow_anonymous: true` 时，服务**拒绝启动**。本仓库自带的 `config.json` 已为内网共用场景
@@ -166,6 +176,9 @@ Docker 部署时该文件以只读方式挂载进容器（`./config.json:/app/co
 | `SZN_PORT` | `server.port` |
 | `SZN_PASSWORD` | `server.password` |
 | `SZN_DATA` | `storage.data_dir` |
+| `SZN_LOG_DIR` | `logging.dir`（compose 默认设为 `/app/logs`，日志独立于 data） |
+| `SZN_LOG_ENABLED` | `logging.enabled`（`0`/`1`） |
+| `SZN_AUDIT_READS` | `logging.audit_reads`（`0`/`1`） |
 
 ## 存储结构
 
@@ -185,6 +198,19 @@ data/notes/<地址>/
 `plain` 为该笔记是否处于纯文本模式（缺省 = Markdown）；`rev` 为正文版本号（软锁用，每次成功写入正文或改密 +1）。
 正文与 meta 的双写由 `note.md.rvpend` / `note.md.rvbackup` 事务标记保护：正常路径写完即清理；
 若进程恰好在两次 rename 之间崩溃，启动时自动按标记回滚或确认提交，保证正文与 `rev` 始终配对。
+
+日志不放在笔记目录内，不会被 TTL 清理波及：
+
+```
+logs/                     # docker compose 挂载的 ./logs（SZN_LOG_DIR=/app/logs）；单二进制默认 data/logs/
+├── system.log            # 系统日志：启动、配置加载、异常、清理任务
+├── system.log.1 … .3     # 轮转归档
+├── audit.log             # 操作日志：JSON Lines（每行一条事件，带 HMAC 链）
+├── audit.log.1 … .4      # 轮转归档（链跨文件连续）
+└── .audit.key            # 链校验密钥（0600，首次启动生成，切勿删除或外泄）
+```
+
+目录权限 `0700`、文件 `0600`；`.audit.key` 丢失会导致新链启用新密钥，旧记录将无法校验（校验命令会明确报告密钥轮换点）。
 
 ## HTTP API
 
@@ -323,6 +349,64 @@ docker run -d --name sznote -p 9720:9720 \
 - **文件互传**：服务器不解包、不校验、不运行，只做字节搬运；扩展名白名单 + PK 魔数识别 + 总配额 + 上下行限速，到期与僵尸会话自动清理
 - **容器加固**：compose 默认 `read_only + cap_drop ALL + no-new-privileges` + tmpfs `/tmp`
 
+## 日志与审计
+
+两类日志**物理分离、互不混写**，均按大小轮转，磁盘占用有硬上限：
+
+| 文件 | 内容 | 用途 |
+|---|---|---|
+| `system.log` | 进程启动、配置加载与热加载、加密/解密失败、回滚告警、TTL 清理、崩溃对账 | 运维排障（同时保留 stderr / `docker logs`） |
+| `audit.log` | 所有**状态变更**与**鉴权事件**的结构化 JSON Lines，带 HMAC 哈希链 | 审计取证、责任追溯、防篡改校验 |
+
+系统日志只保留运行诊断与异常；登录成功、上传、改密、互传创建等「操作事件」不再写进系统日志，全部由 `audit.log` 结构化记录，避免重复与口径不一致。
+
+### 操作日志字段
+
+每行一条 JSON（UTF-8，时间 UTC `RFC3339Nano`）：
+
+```json
+{"actor":"s:9f3c2a1b0e","detail":"dur_ms=3","event":"note.save","hash":"…","ip":"10.0.0.8","kid":"a1b2c3d4","prev":"…","result":"ok","seq":42,"status":200,"target":"mynote","ts":"2026-12-02T04:30:00.123Z","ua":"curl/8.4","v":1}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `ts` / `seq` | UTC 时间戳、单调递增序号（重启后从最后一条续上） |
+| `event` / `target` | 事件名、作用对象（slug / 文件名 / 互传码） |
+| `status` / `result` | HTTP 状态码与归一化结果：`ok` / `denied` / `conflict` / `throttled` / `too_large` / `error` / `rejected` |
+| `ip` / `actor` / `ua` | 来源 IP（经 `trusted_proxies` 解析）、会话**哈希短指纹**（可关联同一人的一串操作、不含原始 token）、User-Agent（截断 120 字） |
+| `detail` | 非敏感补充信息（如耗时 `dur_ms`、队列溢出 `dropped`） |
+| `prev` / `hash` / `kid` | 上一条哈希、本条 HMAC、密钥指纹，构成校验链 |
+
+**绝不写入**：站点/单笔记密码、`X-Note-Password` 头、Cookie 原文、会话令牌、`?ntok=` 等 URL query、笔记正文与附件内容。只取 `URL.Path`，从设计上杜绝凭据随审计日志外泄。
+
+### 记录范围
+
+- **默认始终记录**：登录 / 退出（成功与失败）、笔记保存（含 409 冲突、413 超限、429 锁定、403 跨站拒绝）、密码设置/移除、附件上传/删除、整包导出、历史版本找回、互传创建/完成/下载/删除；被限流或鉴权拒绝的请求同样留痕。
+- **默认跳过**（避免高频噪音）：静态资源、健康检查、会话探测、页面打开与正文读取、附件下载、互传分片上传、附件令牌签发。
+- 需要「访问也要留痕」的合规场景，设 `logging.audit_reads=true`（或 `SZN_AUDIT_READS=1`），上述读取类事件一并记录，代价是日志量上升。
+
+### 防篡改校验
+
+每条记录的 `hash = HMAC-SHA256(.audit.key, prevHash + "\n" + canonicalJSON)`，链跨重启、跨轮转文件连续。删行、改行、插入、重排都会导致后续 `prev` / `seq` / `hash` 对不上：
+
+```bash
+./sznote -verify-audit                 # 用 config.json 推导日志目录
+./sznote -verify-audit ./logs          # 或显式指定目录
+# 正常：audit chain OK: 1234 record(s) in 2 file(s), dir=./logs
+# 异常：audit verification FAILED: ./logs/audit.log:17 TAMPERED: hash mismatch …
+```
+
+退出码 `0` = 链完整，`1` = 校验失败。密钥文件 `.audit.key`（0600）是校验凭据，请与日志一起纳入备份、但**不要和日志放在同一份可写归档里**（否则篡改者可一并重算链）；需要更强的抗抵赖时把日志定期推送到只读/WORM 存储或外部 SIEM。若报告 `key rotation`，说明 `.audit.key` 被更换过，该代次之后的记录用新密钥校验、之前的记录需保留旧密钥单独验证。
+
+### 性能与磁盘
+
+- **请求路径零 I/O**：中间件只做一次非阻塞入队（channel 1024），序列化、HMAC、落盘全部在后台 goroutine 按 `flush_ms`（默认 500ms）或满 64 条批量完成，一次 `Write` 写一批。队列满只累加丢弃计数并写 `audit.overflow` 事件 + 系统日志告警，绝不拖慢或阻塞业务。
+- **不做逐条 fsync**，靠批量写 + 定期 flush 换吞吐；`SIGTERM` / Ctrl+C 会先 `Shutdown` 再排空队列，正常退出不丢最后一批（硬崩溃最多丢一个 flush 周期）。
+- **磁盘硬上限**：`system_max_mb × system_keep + audit_max_mb × audit_keep`，默认 `4×3 + 8×4 = 44MB`，超出自动滚动删除最旧归档，不会无限增长。`logging.enabled=false` 时零文件写入。
+- 目录 `0700`、日志文件 `0600`；compose 把日志挂到独立的 `./logs`，与 `./data` 分离，便于单独设权限、单独备份，也不受笔记 TTL 清理影响。
+
+> 审计落地建议：开启站点密码（否则 `actor` 恒为 `anon`，只能靠 IP 追溯）；反代把真实 IP 加入 `trusted_proxies` 并透传 `Host`；开启 NTP 保证时钟可信；按合规周期把 `audit.log*` 归档到只读存储并留存 `.audit.key` 的副本。
+
 ## 故障排查
 
 - **找不到配置文件 / 不知道写哪些字段**：配置模板是 `config.example.json`（仓库根目录，Release 压缩包内也有），
@@ -332,7 +416,10 @@ docker run -d --name sznote -p 9720:9720 \
 - **启动报「拒绝启动：…无访问密码」**：设置 `server.password`（或 `password_hash`），或在可信内网把 `security.allow_anonymous` 设为 `true`。
 - **上传提示「不允许上传该类型文件」/「文件内容与类型不符」**：主动内容格式（html/svg 等）被禁止，需分享网页代码请贴正文或打包成 zip。
 - **端口占用**：改 `docker-compose.yml` 里 `ports` 的宿主机端口，如 `"8080:9720"`。
-- **改了 config.json 不生效**：需要重启进程（`docker compose restart`）；Docker 下确认挂载的是同一个文件。
+- **改了 config.json 不生效**：需要重启进程（`docker compose restart`）；Docker 下确认挂载的是同一个文件。注意 `logging` 段（日志开关 / 目录 / 轮转 / `audit_reads`）**不支持热加载**，改后必须重启。
+- **没有生成日志文件**：确认 `logging.enabled=true` 且日志目录可写（compose 为 `./logs`，单二进制为 `<data_dir>/logs`）；目录创建失败时服务仍会启动，只降级为 stderr，启动日志里会有 `logging: cannot create …` 告警。
+- **日志里出现 `audit: WARNING queue full`**：短时间突发写操作超过了后台批量落盘能力，部分事件未记录（`audit.overflow` 事件会记下丢失数）。可调大 `flush_ms` 或减少高频读事件（关闭 `audit_reads`）；正常情况下 1024 缓冲 + 500ms 批量足够。
+- **`-verify-audit` 报 `key rotation`**：`.audit.key` 被更换或日志目录被清空过，旧文件与新密钥不匹配；保留旧密钥副本单独校验，或从新代次起重新归档。
 - **config.json 写错**：启动日志会打印「解析失败，全部改用内置默认值」，按提示修 JSON（常见是多了逗号）。
 - **贴日志后标题/斜体乱掉**：日志里的 `#`、`*`、`_` 被当成 Markdown 了 —— 顶栏点「Markdown」切到**纯文本模式**。
 - **提示正文超过上限**：调大 `storage.max_note_mb`，或把大日志当附件上传（附件上限 `storage.max_file_mb`，默认 10MB）。

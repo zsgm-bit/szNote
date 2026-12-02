@@ -45,5 +45,19 @@
     "trusted_proxies": ["127.0.0.1", "::1"],
     "rate_rps": 50,
     "allow_anonymous": false
+  },
+
+  "logging": {
+    "_说明": "系统日志 system.log（运行诊断/异常）与操作日志 audit.log（JSONL + HMAC 哈希链）分开记录。dir 为空时写在 <data_dir>/logs；改成 \"./logs\" 可配合 compose 的独立 logs 挂载。两类日志各自按大小轮转，磁盘占用硬上限 = system_max_mb*system_keep + audit_max_mb*audit_keep（默认 4*3 + 8*4 = 44MB）。改日志配置需重启，热加载不重开文件句柄。",
+    "_审计说明": "audit_reads=false 只记录写操作、鉴权、导出、历史找回、互传下载；置 true 会额外记录正文/附件/页面读取，满足「访问也要留痕」的合规场景，但日志量明显上升。密码、正文、Cookie、X-Note-Password、ntok 一律不进日志。校验完整性用 ./sznote -verify-audit [日志目录]。",
+    "_性能说明": "请求路径只做一次非阻塞入队；序列化、HMAC、落盘由后台批量完成（flush_ms 周期，默认 500ms）。队列满只计丢不阻塞业务，并在日志里告警。enabled=false 时只保留 stderr，零文件写入。",
+    "enabled": true,
+    "dir": "",
+    "system_max_mb": 4,
+    "system_keep": 3,
+    "audit_max_mb": 8,
+    "audit_keep": 4,
+    "audit_reads": false,
+    "flush_ms": 500
   }
 }

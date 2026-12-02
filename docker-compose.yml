@@ -10,13 +10,18 @@ services:
       - "127.0.0.1:9720:9720"            # 宿主机地址:宿主机端口:容器内端口
     environment:
       - TZ=Asia/Shanghai
+      # 日志独立落宿主机 ./logs（系统日志与操作日志分开），不混入业务数据目录，
+      # 便于单独设权限、单独归档备份。想改回 <data_dir>/logs 就删掉这一行。
+      - SZN_LOG_DIR=/app/logs
       # 所有参数都在 config.json 里配置（端口/密码/上限/有效期/限速…）。
       # 如需临时覆盖单个值，可在这里加环境变量，优先级高于 config.json，例如：
       # - SZN_PASSWORD=change-me
       # - SZN_RATE_KBPS=0
+      # - SZN_AUDIT_READS=1
     volumes:
       - ./config.json:/app/config.json:ro   # 配置文件（只读挂载，改完 docker compose restart 生效）
       - ./data:/app/data                    # 笔记与附件持久化
+      - ./logs:/app/logs                    # 系统日志 / 操作日志（独立于 data，0700/0600）
     # ---- 容器加固：只读根文件系统 + 丢弃权限 + 禁止提权 ----
     read_only: true
     tmpfs:

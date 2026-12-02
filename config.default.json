@@ -32,5 +32,15 @@
     "trusted_proxies": ["127.0.0.1", "::1"],
     "rate_rps": 50,
     "allow_anonymous": false
+  },
+  "logging": {
+    "enabled": true,
+    "dir": "",
+    "system_max_mb": 4,
+    "system_keep": 3,
+    "audit_max_mb": 8,
+    "audit_keep": 4,
+    "audit_reads": false,
+    "flush_ms": 500
   }
 }
