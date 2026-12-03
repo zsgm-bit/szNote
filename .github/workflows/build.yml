@@ -168,11 +168,46 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 需要完整历史与标签，才能算出「上个标签 → 本标签」的变更清单
 
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: 生成本版变更说明（release-notes.md）
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          # 上一个标签：本标签指向提交的父提交往上找最近的 tag（^0 剥掉 tag 对象本身）
+          PREV="$(git describe --tags --abbrev=0 "${TAG}^0^" 2>/dev/null || true)"
+          {
+            echo "szNote ${TAG}"
+            echo
+            if [ -n "${PREV}" ]; then
+              echo "**本版变更**（${PREV} → ${TAG}）："
+              echo
+              git log --no-decorate --format='- %s (%h)' "${PREV}..${TAG}"
+              echo
+            else
+              echo "**本版变更**：首个标签，完整功能见 README。"
+              echo
+            fi
+            cat <<'EOF'
+          **压缩包内含**：二进制 + `config.json`（默认配置，直接改这个）+ `config.example.json`（全字段注释模板）+ `README.md`（离线使用文档）+ `LICENSE`
+
+          - 单二进制，无运行时依赖；解压即用
+          - 首次运行：`./sznote -hash '你的密码'`，把输出整行填进 `config.json` 的 `server.password_hash`，再 `./sznote`
+          - 仅内网免密试跑：把 `config.json` 的 `security.allow_anonymous` 改为 `true`（公网禁止）
+          - Docker: `docker run -d -p 9720:9720 -v $PWD/data:/app/data ghcr.io/${{ github.repository }}:${{ github.ref_name }}`
+          - 校验: `sha256sum -c checksums.txt`
+
+          授权：MIT License —— 可自由使用、修改、分发、商用，仅需保留版权与许可声明（见 LICENSE）。
+          EOF
+          } > release-notes.md
+          echo '----- release-notes.md -----'
+          cat release-notes.md
 
       - name: 打包
         run: |
@@ -180,12 +215,11 @@ jobs:
           # 分发物随附：许可文本（MIT 要求保留版权与许可声明）
           #              + 默认配置 config.json（解压即可改，程序只读这个文件名）
           #              + 配置模板 config.example.json（全字段中文注释）
-          #              + README.md（离线可查的使用文档）及其引用的 docs/ 头图
+          #              + README.md（离线可查的使用文档）。docs/ 里只有开发用截图，不进分发包
           cp LICENSE config.example.json README.md dist/
-          cp -r docs dist/docs
           cp config.default.json dist/config.json
           cd dist
-          FILES="LICENSE config.json config.example.json README.md docs"
+          FILES="LICENSE config.json config.example.json README.md"
           for f in sznote_*; do
             case "$f" in
               *.tar.gz|*.zip) continue ;;   # 已打包产物，跳过（保证重复执行幂等）
@@ -203,16 +237,6 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/checksums.txt
-          generate_release_notes: true
-          body: |
-            szNote ${{ github.ref_name }}
-
-            **压缩包内含**：二进制 + `config.json`（默认配置，直接改这个）+ `config.example.json`（全字段注释模板）+ `README.md`（含使用场景漫画，图在 `docs/`）+ `LICENSE`
-
-            - 单二进制，无运行时依赖；解压即用
-            - 首次运行：`./sznote -hash '你的密码'`，把输出整行填进 `config.json` 的 `server.password_hash`，再 `./sznote`
-            - 仅内网免密试跑：把 `config.json` 的 `security.allow_anonymous` 改为 `true`（公网禁止）
-            - Docker: `docker run -d -p 9720:9720 -v $PWD/data:/app/data ghcr.io/${{ github.repository }}:${{ github.ref_name }}`
-            - 校验: `sha256sum -c checksums.txt`
-
-            授权：MIT License —— 可自由使用、修改、分发、商用，仅需保留版权与许可声明（见 LICENSE）。
+          generate_release_notes: true   # 在正文后追加 Full Changelog 对比链接
+          body_path: release-notes.md
+          overwrite_files: true          # 重跑同一标签时替换旧资产，避免重复文件
