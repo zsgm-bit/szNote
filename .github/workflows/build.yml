@@ -240,3 +240,9 @@ jobs:
           generate_release_notes: true   # 在正文后追加 Full Changelog 对比链接
           body_path: release-notes.md
           overwrite_files: true          # 重跑同一标签时替换旧资产，避免重复文件
+
+      # action-gh-release 对「已存在」的 Release 只补资产不更新正文，这里强制刷一遍
+      - name: 强制刷新 Release 正文
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${GITHUB_REF_NAME}" --notes-file release-notes.md
