@@ -12,3 +12,6 @@ quicknote.exe
 *.bak_*
 deploy/
 config.json
+
+# Go linker backup of previously built binary
+*.exe~

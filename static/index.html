@@ -38,10 +38,16 @@
   <symbol id="icon-link2" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l2.5-2.5a5 5 0 0 0-7-7L11.5 5.5"/><path d="M14 11a5 5 0 0 0-7.5-.5L4 13a5 5 0 0 0 7 7l1.5-1.5"/></symbol>
   <symbol id="icon-heading" viewBox="0 0 24 24"><path d="M6 4v16M18 4v16M6 12h12"/></symbol>
   <symbol id="icon-paperclip" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
-  <symbol id="icon-pin" viewBox="0 0 24 24"><line x1="12" y1="17" x2="12" y2="2"/><path d="M5 17h14l-1.7 3.5a1 1 0 0 1-.9.5H7.6a1 1 0 0 1-.9-.5z"/></symbol>
+  <!-- 钉住图标：全站唯一来源（附件面板的钉住按钮）。替换图标只改这一个 symbol。 -->
+  <symbol id="icon-pin" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z"/></symbol>
+  <symbol id="icon-plus" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></symbol>
   <symbol id="icon-chev-left" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></symbol>
   <symbol id="icon-chev-right" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></symbol>
+  <symbol id="icon-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+  <!-- 回到顶部：用户提供的 66回到顶部.svg 原路径（填充式图标，故显式指定 fill） -->
+  <symbol id="icon-back-top" viewBox="310 276 404 394"><path fill="currentColor" stroke="none" d="M676.3 349.9H348c-15.4 0-27.9-14.4-27.9-32s12.6-32 27.9-32h328.2c15.4 0 27.9 14.4 27.9 32 0.1 17.6-12.5 32-27.8 32zM697.1 564.3L544.6 406.7c-18.7-16.1-46.4-16.1-65 0L327 564.3c-4.6 5.5-7.1 12.3-7.2 19.5 0.4 17.7 15.1 31.7 32.8 31.3h45.8c9.2-0.4 16.9 6.6 17.4 15.8v73.8c0.1 18.4 15 33.3 33.4 33.3h126.5c17.2 0.8 31.6-12.6 32.4-29.7v-77c0.1-9.2 7.6-16.5 16.8-16.4h44.3c17.7 1.6 33.3-11.4 34.9-29.1v-2.4c0-7.2-2.6-14.1-7.2-19.6l0.2 0.5z"/></symbol>
   <symbol id="icon-dock" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></symbol>
+  <symbol id="icon-archive" viewBox="0 0 24 24"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><line x1="10" y1="12" x2="14" y2="12"/></symbol>
 </svg>
 
 <!-- ========== 登录（站点密码启用时显示） ========== -->
@@ -81,85 +87,132 @@
 <!-- ========== 编辑器页 ========== -->
 <main id="editor" class="hidden">
   <header class="topbar">
-    <a class="brand" href="/" aria-label="szNote 首页"><span class="brand-badge" aria-hidden="true"><svg class="icon"><use href="#icon-note"></use></svg></span>szNote</a>
-    <span class="brand-divider" aria-hidden="true"></span>
-    <span id="docTitle" class="doc-title"></span>
-    <div id="statusWrap">
-      <button id="btnPlain" type="button" title="切换纯文本模式：不解析 Markdown，日志与命令原样显示">Markdown</button>
-      <button id="modeTag" type="button" class="hidden" title="预览"></button>
+    <a class="brand" href="/" aria-label="szNote 首页">
+      <span class="brand-badge" aria-hidden="true"><svg class="icon"><use href="#icon-note"></use></svg></span>
+      <span class="brand-name">szNote</span>
+    </a>
+    <!-- 中间：三态视图下拉（编辑 / 分屏 / 预览）。颜色仍随状态变化，切换动画保持不变 -->
+    <div class="topbar-status">
+      <div id="modeMenu" class="mode-menu hidden">
+        <!-- 点文字=循环切换，点右下角小箭头=下拉选择 -->
+        <button id="modeTag" type="button" class="pill" aria-haspopup="menu" aria-expanded="false" aria-controls="modeList" title="当前：编辑 · 点击循环切换视图，点小箭头可选（Ctrl+P 同样循环）"><span id="modeTagText">编辑</span><span class="pill-chev" aria-hidden="true"></span></button>
+        <div id="modeList" class="mode-list hidden" role="menu" aria-label="视图模式">
+          <button type="button" role="menuitem" data-mode="0">编辑</button>
+          <button type="button" role="menuitem" data-mode="1">分屏</button>
+          <button type="button" role="menuitem" data-mode="2">预览</button>
+        </div>
+      </div>
     </div>
+
     <div class="top-actions">
-      <button id="attachToggle" type="button" title="显示 / 收起附件面板"><svg class="icon" aria-hidden="true"><use href="#icon-paperclip"></use></svg>附件</button>
-      <button id="btnLock" type="button" title="笔记密码：给这条笔记单独加锁 / 解锁"><svg class="icon" aria-hidden="true"><use href="#icon-lock"></use></svg>锁定</button>
-      <button id="btnSwap" type="button" title="文件互传：发送 / 接收（服务器中转）"><svg class="icon" aria-hidden="true"><use href="#icon-swap"></use></svg>文件互传</button>
-      <select id="ttlSelect" aria-label="无人访问保留时长" title="无人访问保留时长：到期后笔记与附件自动删除">
+      <button id="tbPinBtn" type="button" class="act-btn" title="钉住顶栏：常驻显示" aria-label="钉住顶栏" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#icon-pin"></use></svg></button>
+      <span class="divider-v" aria-hidden="true"></span>
+      <button id="attachToggle" type="button" class="act-btn" title="附件面板：显示 / 收起" aria-label="附件面板"><svg class="icon" aria-hidden="true"><use href="#icon-paperclip"></use></svg></button>
+      <button id="btnLock" type="button" class="act-btn" title="笔记密码：给这条笔记单独加锁 / 解锁" aria-label="笔记密码"><svg class="icon" aria-hidden="true"><use href="#icon-lock"></use></svg></button>
+      <button id="btnSwap" type="button" class="act-btn" title="文件互传：发送 / 接收（服务器中转）" aria-label="文件互传"><svg class="icon" aria-hidden="true"><use href="#icon-swap"></use></svg></button>
+      <span class="divider-v" aria-hidden="true"></span>
+      <select id="ttlSelect" class="act-select" aria-label="无人访问保留时长" title="无人访问保留时长：到期后笔记与附件自动删除">
         <option value="24" selected title="1 天无人访问后删除">1 天</option>
         <option value="72" title="3 天无人访问后删除">3 天</option>
         <option value="120" title="5 天无人访问后删除">5 天</option>
         <option value="168" title="7 天无人访问后删除">7 天</option>
       </select>
-      <button id="btnExport" type="button" title="打包下载正文和附件"><svg class="icon" aria-hidden="true"><use href="#icon-download"></use></svg>导出</button>
-      <button id="btnLogout" type="button" class="ghost" title="退出登录"><svg class="icon" aria-hidden="true"><use href="#icon-logout"></use></svg>退出</button>
+      <button id="btnExport" type="button" class="act-btn primary" title="打包下载正文和附件"><svg class="icon" aria-hidden="true"><use href="#icon-download"></use></svg><span>导出</span></button>
+      <span class="divider-v" aria-hidden="true"></span>
+      <button id="btnLogout" type="button" class="act-btn danger" title="退出登录" aria-label="退出登录"><svg class="icon" aria-hidden="true"><use href="#icon-logout"></use></svg></button>
     </div>
   </header>
 
-  <!-- 纯文本模式提示条（仅在纯文本模式下显示） -->
-  <div id="plainHint" class="hidden">
-    <span class="ph-badge">纯文本</span>
-    <span class="ph-text">原样显示，不解析 Markdown。适合贴日志、命令、配置。</span>
-    <button id="btnCopyAll" type="button" class="mini">复制全部</button>
-    <button id="btnPlainOff" type="button" class="mini">切回 Markdown</button>
-  </div>
+  <div class="editor-body" id="editorBody">
+    <!-- 工作区：卡片化分栏 + 可钉住的附件面板 -->
+    <div class="workspace" id="workspace">
+      <section id="panes" class="split-main" aria-label="笔记工作区">
 
-  <!-- Markdown 工具栏（仅编辑器页、全屏预览时隐藏；操作与 Ctrl+B/I/K 快捷键一致）。
-       停靠位置可切换：顶部 / 编辑区左侧 / 右侧（#dockBtn 循环，偏好存本机） -->
-  <div id="mdToolbar" class="hidden" role="toolbar" aria-label="Markdown 格式工具栏">
-    <button type="button" data-md="bold" title="加粗 (Ctrl+B)" aria-label="加粗"><svg class="icon" aria-hidden="true"><use href="#icon-bold"></use></svg></button>
-    <button type="button" data-md="italic" title="斜体 (Ctrl+I)" aria-label="斜体"><svg class="icon" aria-hidden="true"><use href="#icon-italic"></use></svg></button>
-    <button type="button" data-md="heading" title="标题：循环切换级别" aria-label="标题"><svg class="icon" aria-hidden="true"><use href="#icon-heading"></use></svg></button>
-    <span class="tb-sep" aria-hidden="true"></span>
-    <button type="button" data-md="link" title="插入链接 (Ctrl+K)" aria-label="插入链接"><svg class="icon" aria-hidden="true"><use href="#icon-link2"></use></svg></button>
-    <button type="button" data-md="image" title="插入图片引用" aria-label="插入图片引用"><svg class="icon" aria-hidden="true"><use href="#icon-image"></use></svg></button>
-    <span class="tb-hint" aria-hidden="true">Ctrl+V 粘贴截图，文件可拖入附件区</span>
-    <button id="dockBtn" type="button" class="tb-dock" title="切换工具栏位置：顶部 / 左侧 / 右侧（本机记住）" aria-label="切换工具栏停靠位置"><svg class="icon" aria-hidden="true"><use href="#icon-dock"></use></svg></button>
-  </div>
+        <section class="pane editor-pane" aria-label="编辑区">
+          <div class="card-head">
+            <!-- Markdown / 纯文本 切换胶囊 -->
+            <button id="btnPlain" type="button" class="head-pill">Markdown</button>
+            <!-- Markdown 工具栏：只允许停在编辑卡内、Markdown 胶囊右侧（垂直居中）。
+                 可用宽度不够时由 app.js 自动收起（syncMdToolbar），不再有左右停靠 -->
+            <div id="mdToolbar" class="hidden in-head" role="toolbar" aria-label="Markdown 格式工具栏">
+              <button type="button" data-md="bold" title="加粗 (Ctrl+B)" aria-label="加粗"><svg class="icon" aria-hidden="true"><use href="#icon-bold"></use></svg></button>
+              <button type="button" data-md="italic" title="斜体 (Ctrl+I)" aria-label="斜体"><svg class="icon" aria-hidden="true"><use href="#icon-italic"></use></svg></button>
+              <button type="button" data-md="heading" title="标题：循环切换级别" aria-label="标题"><svg class="icon" aria-hidden="true"><use href="#icon-heading"></use></svg></button>
+              <span class="tb-sep" aria-hidden="true"></span>
+              <button type="button" data-md="link" title="插入链接 (Ctrl+K)" aria-label="插入链接"><svg class="icon" aria-hidden="true"><use href="#icon-link2"></use></svg></button>
+              <button type="button" data-md="image" title="插入图片引用" aria-label="插入图片引用"><svg class="icon" aria-hidden="true"><use href="#icon-image"></use></svg></button>
+            </div>
+            <!-- 编辑卡右侧工具：编码下拉 + 回到顶部（图标来自用户提供的 SVG） -->
+            <div class="head-tools">
+              <div id="encodingMenu" class="head-menu">
+                <button id="encodingBtn" type="button" class="head-pill encoding-btn" title="正文保存编码" aria-haspopup="menu" aria-expanded="false" aria-controls="encodingList">编码</button>
+                <div id="encodingList" class="head-menu-list hidden" role="menu" aria-label="正文编码">
+                  <button type="button" role="menuitemradio" data-enc="utf8" class="active">UTF-8</button>
+                  <button type="button" role="menuitemradio" data-enc="utf8bom">UTF-8 BOM</button>
+                  <button type="button" role="menuitemradio" data-enc="utf16le">UTF-16LE</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="pane-body" id="editorWrap">
+            <div id="gutter" aria-hidden="true"></div>
+            <textarea id="content" spellcheck="false" aria-label="笔记内容" placeholder="在这里输入 Markdown…&#10;&#10;支持直接 Ctrl+V 粘贴截图，或把文件拖进来。">__BOOT__</textarea>
+          </div>
+          <!-- 回到顶部：悬浮在编辑框右下角（Markdown / 纯文本共用），滚动到顶部附近自动隐藏 -->
+          <button id="contentTop" type="button" class="fab-top hidden" title="回到顶部" aria-label="编辑区回到顶部"><svg class="icon" aria-hidden="true"><use href="#icon-back-top"></use></svg></button>
+        </section>
 
-  <div class="editor-body">
-    <section id="panes" aria-label="笔记工作区">
-<!-- __BOOT__：服务端把已存在笔记的正文（HTML 转义后）替换到这里，首屏即见全文 -->
-      <div id="gutter" aria-hidden="true"></div>
-      <textarea id="content" spellcheck="false" aria-label="笔记内容" placeholder="在这里输入 Markdown…&#10;&#10;支持直接 Ctrl+V 粘贴截图，或把文件拖进来。">__BOOT__</textarea>
-      <div id="splitV" class="divider v" role="separator" tabindex="0" aria-label="调整编辑器与预览比例" aria-valuemin="10" aria-valuemax="95" aria-valuenow="50" title="拖动调整宽度"></div>
-      <div id="preview" class="markdown hidden" aria-label="Markdown 预览"></div>
-    </section>
+        <div id="splitV" class="divider v" role="separator" tabindex="0" aria-label="调整编辑器与预览比例" aria-valuemin="10" aria-valuemax="95" aria-valuenow="50" title="拖动调整宽度"></div>
 
-    <div id="splitH" class="divider h" title="拖动调整附件栏宽度"></div>
+        <section class="pane preview-pane" aria-label="预览">
+          <div class="card-head preview-head">
+            <span class="head-label">预览</span>
+          </div>
+          <div id="preview" class="markdown hidden" aria-label="Markdown 预览"></div>
+        </section>
 
-    <aside id="filesPanel" aria-label="附件列表">
-      <div class="attach-head">
-        <button id="pinBtn" type="button" class="pin-btn" title="钉住：常驻显示；取消钉住后变为临时浮层，点面板外自动收起" aria-label="钉住附件面板"><svg class="icon" aria-hidden="true"><use href="#icon-pin"></use></svg></button>
-        <span class="attach-title">附件</span>
-        <span id="fileCount" class="attach-count" hidden>0</span>
-        <span class="spacer" aria-hidden="true"></span>
-        <button id="btnUpload" type="button" class="upload-btn" title="上传附件（也可直接把文件拖进来）">＋ 上传</button>
-        <button id="hideBtn" type="button" class="head-icon-btn" title="收起附件面板" aria-label="收起附件面板"><svg class="icon" aria-hidden="true"><use href="#icon-chev-right"></use></svg></button>
+      </section>
+
+      <div id="splitH" class="divider h" title="拖动调整附件栏宽度"></div>
+
+      <aside id="filesPanel" aria-label="附件列表">
+        <div class="attach-head">
+          <span class="attach-title">附件</span>
+          <span id="fileCount" class="attach-count" hidden>0</span>
+          <span class="spacer" aria-hidden="true"></span>
+          <!-- 点「上传」展开拖放区；点「钉住」左侧紧邻「收起」，中间分割线 -->
+          <button id="btnUpload" type="button" class="upload-btn" title="展开拖放区（也可直接把文件拖到面板里）"><svg class="icon" aria-hidden="true"><use href="#icon-upload"></use></svg><span>上传</span></button>
+          <button id="pinBtn" type="button" class="pin-btn" title="钉住：常驻显示；取消钉住后变为临时浮层，点面板外自动收起" aria-label="钉住附件面板"><svg class="icon" aria-hidden="true"><use href="#icon-pin"></use></svg></button>
+          <span class="divider-v attach-divider" aria-hidden="true"></span>
+          <button id="hideBtn" type="button" class="head-icon-btn" title="收起附件面板" aria-label="收起附件面板"><svg class="icon" aria-hidden="true"><use href="#icon-chev-right"></use></svg></button>
+        </div>
+        <div class="attach-scroll">
+          <div id="filesDrop" class="attach-drop hidden" title="点击选择文件上传">
+            <div class="dz-icon" aria-hidden="true"><svg class="icon"><use href="#icon-upload"></use></svg></div>
+            <p>将图片、文件拖到此处<br>或 <b>点击上传</b>，支持 Ctrl+V 粘贴截图</p>
+          </div>
+          <ul id="fileList"></ul>
+          <p id="filesEmpty" class="muted">暂无附件。粘贴图片、上传文件或直接把文件拖到这里。</p>
+        </div>
+      </aside>
+
+      <!-- 窄屏附件抽屉的遮罩：点一下收起，同时压暗正文，明确层级 -->
+      <div id="attachScrim" class="scrim" aria-hidden="true"></div>
+
+      <div id="attachStrip" class="attach-strip" title="展开附件面板">
+        <button id="showAttachBtn" type="button" class="head-icon-btn" aria-label="展开附件面板"><svg class="icon" aria-hidden="true"><use href="#icon-chev-left"></use></svg></button>
+        <span class="strip-label" aria-hidden="true">附件</span>
       </div>
-      <div id="filesDrop" class="attach-drop" title="点击选择文件上传">
-        <p>拖文件到这里，或 <b>点击上传</b><br>支持 Ctrl+V 粘贴截图</p>
-      </div>
-      <ul id="fileList"></ul>
-      <p id="filesEmpty" class="muted">暂无附件。粘贴图片、上传文件或直接把文件拖到这里。</p>
-    </aside>
-    <div id="attachStrip" class="attach-strip" title="展开附件面板">
-      <button id="showAttachBtn" type="button" class="head-icon-btn" aria-label="展开附件面板"><svg class="icon" aria-hidden="true"><use href="#icon-chev-left"></use></svg></button>
-      <span class="strip-label" aria-hidden="true">附件</span>
     </div>
   </div>
 
-  <!-- 状态栏：保存状态等轻量信息 -->
+  <!-- 状态栏：保存状态 + 正文统计 -->
   <footer class="statusbar">
-    <span id="status" class="muted" role="status" aria-live="polite"></span>
-    <div class="right"><span>偏好仅保存在本机浏览器</span></div>
+    <span class="st" role="status" aria-live="polite"><span id="statDot" class="dot"></span><span id="status"></span></span>
+    <span id="statCount" class="st muted"></span>
+    <div class="right">
+      <span>偏好仅保存在本机浏览器</span>
+    </div>
   </footer>
 
   <input id="fileInput" type="file" multiple hidden aria-label="选择要上传的附件">
@@ -206,7 +259,10 @@
 <div id="pwdMask" class="modal-mask hidden">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="pwdTitle">
     <div class="modal-head">
-      <h3 id="pwdTitle">笔记密码</h3>
+      <div class="pwd-title-wrap">
+        <h3 id="pwdTitle">笔记密码</h3>
+        <span id="pwdState" class="pwd-state">当前状态：未设密码</span>
+      </div>
       <button id="pwdClose" type="button" class="mini" title="关闭" aria-label="关闭笔记密码弹窗"><svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
     </div>
     <!-- 解锁模式：打开受保护笔记时出现 -->
@@ -219,13 +275,21 @@
     </div>
     <!-- 管理模式：顶栏「锁定」按钮打开 -->
     <div id="pwdManage" class="hidden">
-      <p id="pwdState" class="hint muted"></p>
-      <div class="home-form">
-        <input id="pwdNew" type="password" placeholder="密码（4–128 位）" aria-label="笔记新密码" autocomplete="new-password">
-        <button id="btnPwdSet" type="button" class="primary">设置 / 更改</button>
+      <div class="pwd-field">
+        <label for="pwdNew">新密码</label>
+        <input id="pwdNew" type="password" placeholder="4–128 位" aria-label="笔记新密码" autocomplete="new-password">
       </div>
-      <div class="home-form">
-        <input id="pwdOld" type="password" placeholder="当前密码（已设密码时必填）" aria-label="当前笔记密码" autocomplete="off">
+      <div class="pwd-field">
+        <label for="pwdConfirm">确认密码</label>
+        <input id="pwdConfirm" type="password" placeholder="再输入一次新密码" aria-label="确认新密码" autocomplete="new-password">
+      </div>
+      <div class="pwd-field">
+        <label for="pwdOld">当前密码</label>
+        <input id="pwdOld" type="password" placeholder="更改 / 移除时必填" aria-label="当前笔记密码" autocomplete="off">
+      </div>
+      <div class="pwd-actions">
+        <button id="btnPwdSet" type="button" class="primary">设置</button>
+        <button id="btnPwdChange" type="button" class="primary">更改</button>
         <button id="btnPwdRemove" type="button" class="ghost">移除密码</button>
       </div>
       <p class="hint muted">正文将以 AES-256-CBC 加密落盘，服务器磁盘上不再存明文。附件不加密；密码经网络明文传输，公网请使用 HTTPS。</p>

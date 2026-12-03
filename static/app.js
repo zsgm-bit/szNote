@@ -13,10 +13,12 @@ const $ = (id) => document.getElementById(id);
 let dirty = false;
 let previewMode = 0; // 0=仅编辑 1=分屏 2=全屏预览
 let plainMode = false; // 纯文本模式：不解析 Markdown
+let noteEncoding = "utf8"; // 编辑卡「编码」下拉的选择：utf8 / utf8bom / utf16le
 let MAX_NOTE_MB = 5; // 由 /api/health 下发，仅用于报错提示
 let HEALTH = {}; // /api/health 结果：transfer 配置等，boot 时填充
 let saveTimer = null;
 let renderTimer = null;
+let statTimer = null;
 let renderGen = 0; // 渲染代次：异步续签后丢弃过期渲染，防旧内容闪现
 
 /* 单笔记密码：仅存 sessionStorage（标签页关闭即清），随请求头 X-Note-Password 发送 */
@@ -90,11 +92,29 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove("show"), 2200);
 }
 
-function setStatus(msg) { $("status").textContent = msg; }
+function setStatus(msg, state = "ok") {
+  const el = $("status");
+  if (el) el.textContent = msg;
+  /* 状态栏圆点：ok 已保存 / dirty 有改动 / busy 传输中 / error 失败 */
+  const dot = $("statDot");
+  if (dot) dot.className = "dot " + state;
+}
+
+/* 正文统计（去空白字数 + 行数）：仅在输入防抖与加载后更新，避免每次按键重排 */
+function updateStats() {
+  const el = $("statCount");
+  if (!el) return;
+  const v = $("content").value;
+  if (!v) { el.textContent = ""; return; }
+  const chars = v.replace(/\s/g, "").length;
+  const lines = v.split("\n").length;
+  el.textContent = "正文 " + chars.toLocaleString("zh-CN") + " 字 · " + lines.toLocaleString("zh-CN") + " 行";
+}
 
 /* ---------- 界面偏好（仅存本机 localStorage）：工具栏停靠 + 附件面板 ---------- */
 const UI_KEY = "sznote-ui-prefs-v1";
-const UI_DEFAULTS = { dock: "top", attachOpen: true, attachPinned: true };
+/* 默认：附件面板常驻可见；顶栏不钉住 —— 往下读正文时自动让出高度 */
+const UI_DEFAULTS = { attachOpen: true, attachPinned: true, topPinned: false };
 let uiPrefs = (() => {
   try { return Object.assign({}, UI_DEFAULTS, JSON.parse(localStorage.getItem(UI_KEY) || "{}")); }
   catch { return Object.assign({}, UI_DEFAULTS); }
@@ -103,48 +123,168 @@ function saveUiPrefs() {
   try { localStorage.setItem(UI_KEY, JSON.stringify(uiPrefs)); } catch { /* 隐私模式 */ }
 }
 
-/* 工具栏停靠：顶部（默认，编辑区上方通栏）/ 左侧 / 右侧竖条；≤900px 强制顶部 */
-const DOCK_ORDER = ["top", "left", "right"];
-const DOCK_LABEL = { top: "顶部", left: "左侧", right: "右侧" };
-let mdToolbarHome = null; // 原始 DOM 位置，切回顶部时还原
+/* ---------- Markdown 工具栏：只能待在编辑卡里（Markdown 胶囊右侧、垂直居中） ---------- */
+let wasNarrow = window.innerWidth <= 900;
+let mdFitQueued = false;
 
-function setupDock() {
+/* 宽度不够就整体隐藏：宁可少一排按钮，也不让它挤到卡片外或被压成半个 */
+function syncMdToolbar() {
   const tb = $("mdToolbar");
-  mdToolbarHome = { parent: tb.parentNode, next: tb.nextSibling };
-  $("dockBtn").onclick = () => {
-    uiPrefs.dock = DOCK_ORDER[(DOCK_ORDER.indexOf(uiPrefs.dock) + 1) % DOCK_ORDER.length];
-    saveUiPrefs();
-    applyDock();
-    toast("工具栏已切换至" + DOCK_LABEL[uiPrefs.dock] + "（本机记住）");
-  };
-  let rt = 0;
-  window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(applyDock, 150); });
-  applyDock();
+  if (!tb) return;
+  if (plainMode || previewMode === 2) { tb.classList.add("hidden"); return; } // 纯文本 / 全屏预览
+  tb.classList.remove("hidden");
+  const head = tb.parentElement;
+  if (!head || !head.classList.contains("card-head")) return;
+  const avail = head.clientWidth - 26;                        // 左右内边距
+  /* 用 scrollWidth 取「自然宽度」：工具栏是收缩型 flex 项，offsetWidth 会被压扁而永远「放得下」 */
+  const tbW = Math.max(tb.scrollWidth, tb.offsetWidth);
+  const tools = head.querySelector(".head-tools");            // 编码 + 回到顶部也要占位
+  const toolsW = tools ? tools.offsetWidth + 8 : 0;
+  const need = ($("btnPlain") ? $("btnPlain").offsetWidth : 0) + 12 + tbW + toolsW;
+  tb.classList.toggle("hidden", need > avail);
 }
 
-function applyDock() {
-  const tb = $("mdToolbar");
-  if (!tb || !mdToolbarHome) return;
-  const narrow = window.innerWidth <= 900;
-  const dock = narrow ? "top" : (DOCK_ORDER.includes(uiPrefs.dock) ? uiPrefs.dock : "top");
-  tb.classList.remove("dock-left", "dock-right");
-  const body = document.querySelector("#editor .editor-body");
-  if (!body) return;
-  if (dock === "left") {
-    tb.classList.add("dock-left");
-    body.insertBefore(tb, body.firstElementChild);
-  } else if (dock === "right") {
-    tb.classList.add("dock-right");
-    body.appendChild(tb);
-  } else {
-    mdToolbarHome.parent.insertBefore(tb, mdToolbarHome.next);
+function queueMdToolbarSync() {
+  if (mdFitQueued) return;
+  mdFitQueued = true;
+  requestAnimationFrame(() => { mdFitQueued = false; syncMdToolbar(); syncPaneFade(); });
+}
+
+function setupMdToolbar() {
+  syncMdToolbar();
+  let rt = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(rt);
+    rt = setTimeout(() => {
+      syncMdToolbar();
+      /* 由宽变窄：附件抽屉会盖住正文，自动收起（不改写已保存的偏好） */
+      const narrow = window.innerWidth <= 900;
+      if (narrow && !wasNarrow && uiPrefs.attachOpen) {
+        uiPrefs.attachOpen = false;
+        applyAttach();
+      }
+      wasNarrow = narrow;
+      syncPaneFade();
+    }, 120);
+  });
+  /* 拖动分栏比例只改编辑卡宽度，不触发 resize，所以盯卡片本身 */
+  if (window.ResizeObserver) {
+    const pane = document.querySelector(".editor-pane");
+    if (pane) new ResizeObserver(queueMdToolbarSync).observe(pane);
   }
+  queueMdToolbarSync();
+}
+
+/* ---------- 顶栏：钉住常驻 / 不钉住则滚动时自动收起 ---------- */
+function setupTopbar() {
+  const ed = $("editor");
+  const bar = document.querySelector(".topbar");
+  const pin = $("tbPinBtn");
+  if (!ed || !bar || !pin) return;
+
+  let hidden = false;
+  const paint = () => {
+    pin.classList.toggle("active", !!uiPrefs.topPinned);
+    pin.setAttribute("aria-pressed", uiPrefs.topPinned ? "true" : "false");
+    pin.title = uiPrefs.topPinned
+      ? "顶栏已钉住：常驻显示。点击取消钉住（往下读时自动隐藏）"
+      : "顶栏未钉住：往下读正文时自动隐藏；向上滚或鼠标移到顶部即回来。点击钉住";
+  };
+  const show = () => {
+    if (!hidden) return;
+    hidden = false;
+    ed.classList.remove("tb-hidden");
+  };
+  const hide = () => {
+    if (hidden || uiPrefs.topPinned) return;
+    hidden = true;
+    ed.classList.add("tb-hidden");
+  };
+
+  pin.onclick = () => {
+    uiPrefs.topPinned = !uiPrefs.topPinned;
+    saveUiPrefs();
+    paint();
+    if (uiPrefs.topPinned) show();
+    toast(uiPrefs.topPinned ? "顶栏已钉住，滚动时保持显示" : "顶栏未钉住：往下读时自动隐藏");
+  };
+
+  /* 每个滚动容器各记各的位置，编辑区与预览区互不干扰 */
+  const lastY = new WeakMap();
+  const onScroll = (e) => {
+    const el = e.target;
+    if (!el) return;
+    const y = el.scrollTop || 0;
+    const prev = lastY.has(el) ? lastY.get(el) : 0;
+    lastY.set(el, y);
+    if (y <= 6) { show(); return; }          // 回到顶部：一定显示
+    if (y > prev + 2) hide();                // 往下读：让出高度
+    else if (y < prev - 2) show();           // 往回翻：立刻回来
+  };
+  const content = $("content");
+  const preview = $("preview");
+  if (content) content.addEventListener("scroll", onScroll, { passive: true });
+  if (preview) preview.addEventListener("scroll", onScroll, { passive: true });
+
+  /* 藏起来之后仍要能唤回：鼠标顶到窗口上沿 / 焦点回到顶栏 / Esc */
+  document.addEventListener("mousemove", (e) => {
+    if (hidden && e.clientY <= 10) show();
+  }, { passive: true });
+  document.addEventListener("focusin", (e) => { if (bar.contains(e.target)) show(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && hidden) show(); });
+  paint();
+}
+
+/* ---------- 窄屏分栏：底部淡出提示（正文被固定高度切断时出现） ---------- */
+function syncPaneFade() {
+  const narrow = window.innerWidth <= 900;
+  const pairs = [["content", ".editor-pane"], ["preview", ".preview-pane"]];
+  for (const [id, sel] of pairs) {
+    const el = $(id);
+    const pane = document.querySelector(sel);
+    if (!el || !pane) continue;
+    const more = el.scrollHeight - el.scrollTop - el.clientHeight > 8;
+    pane.classList.toggle("can-scroll", narrow && more);
+  }
+}
+
+function setupPaneFade() {
+  const content = $("content");
+  const preview = $("preview");
+  for (const el of [content, preview]) {
+    if (el) el.addEventListener("scroll", syncPaneFade, { passive: true });
+  }
+  if (content) content.addEventListener("input", syncPaneFade);
+  if (preview && window.MutationObserver) {
+    new MutationObserver(syncPaneFade).observe(preview, { childList: true, subtree: true, characterData: true });
+  }
+  window.addEventListener("resize", () => setTimeout(syncPaneFade, 180));
+  syncPaneFade();
+}
+
+/* ---------- 编辑框右下角的「回到顶部」：滚过一屏才出现，到顶自动隐藏 ---------- */
+function syncContentTop() {
+  const btn = $("contentTop"), ta = $("content");
+  if (!btn || !ta) return;
+  const scrolled = ta.scrollTop > 40 && ta.scrollHeight > ta.clientHeight + 8;
+  btn.classList.toggle("hidden", !scrolled);
+}
+
+function setupContentTop() {
+  const ta = $("content");
+  if (!ta) return;
+  ta.addEventListener("scroll", syncContentTop, { passive: true });
+  ta.addEventListener("input", syncContentTop);
+  window.addEventListener("resize", () => setTimeout(syncContentTop, 180));
+  syncContentTop();
 }
 
 /* 附件面板：钉住（常驻，可拖宽）/ 临时浮层（点外部收起）/ 收起（右侧窄边条展开入口） */
 function setupAttachPanel() {
   const panel = $("filesPanel");
   const strip = $("attachStrip");
+  /* 窄屏附件是覆盖式抽屉，常驻展开会挡住正文：进入窄屏先收起（桌面偏好照旧保留） */
+  if (window.innerWidth <= 900) uiPrefs.attachOpen = false;
   $("attachToggle").onclick = () => {
     uiPrefs.attachOpen = !uiPrefs.attachOpen;
     saveUiPrefs();
@@ -187,6 +327,16 @@ function setupAttachPanel() {
     saveUiPrefs();
     applyAttach();
   });
+  /* 遮罩：点一下收起抽屉（窄屏） */
+  const scrim = $("attachScrim");
+  if (scrim) {
+    scrim.addEventListener("click", () => {
+      if (!uiPrefs.attachOpen) return;
+      uiPrefs.attachOpen = false;
+      saveUiPrefs();
+      applyAttach();
+    });
+  }
   /* 空态引导区：点击调起文件选择 */
   $("filesDrop").onclick = () => $("fileInput").click();
   applyAttach();
@@ -196,11 +346,15 @@ function applyAttach() {
   const panel = $("filesPanel");
   const strip = $("attachStrip");
   const h = $("splitH");
+  const scrim = $("attachScrim");
+  const narrow = window.innerWidth <= 900;
   const open = !!uiPrefs.attachOpen;
-  const pinned = !!uiPrefs.attachPinned;
+  /* 窄屏没有「并排」这回事：抽屉一律按浮层处理，并配遮罩压暗正文 */
+  const pinned = !!uiPrefs.attachPinned && !narrow;
   panel.classList.toggle("closed", !open);
   panel.classList.toggle("overlay", open && !pinned);
   strip.classList.toggle("show", !open);
+  if (scrim) scrim.classList.toggle("show", open && narrow);
   if (h) h.style.display = (open && pinned) ? "" : "none";
   const pin = $("pinBtn");
   if (pin) pin.classList.toggle("on", pinned);
@@ -528,15 +682,26 @@ function setupHome() {
 function setupEditor() {
   const ta = $("content");
   document.title = "/" + slug + " · szNote";
-  const dt = $("docTitle");
-  if (dt) dt.textContent = "/" + slug;
 
-  $("modeTag").onclick = togglePreview; // 顶栏中间的模式指示兼作预览切换按钮
+  setupModeMenu();          // 顶栏中间三态下拉（编辑 / 分屏 / 预览）
+  setupEncodingMenu();      // 编辑卡编码下拉
+  /* 全屏预览时 textarea 不可见，Ctrl+P 补一个文档级兜底（编辑框内仍由上面的监听处理，不会重复触发） */
+  document.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "p") return;
+    const t = e.target;
+    if (t && /^(TEXTAREA|INPUT|SELECT)$/.test(t.tagName)) return;
+    e.preventDefault();
+    togglePreview();
+  });
   $("btnPlain").onclick = () => setPlain(!plainMode, true);
-  $("btnPlainOff").onclick = () => setPlain(false, true);
-  $("btnCopyAll").onclick = () => copyText($("content").value);
-  $("btnUpload").onclick = () => $("fileInput").click();
+  /* 「上传」按钮：展开 / 收起面板里的拖放区（平时隐藏，不占版面；拖文件进面板不受影响） */
+  $("btnUpload").onclick = (e) => {
+    e.stopPropagation();
+    $("filesDrop").classList.toggle("hidden");
+  };
   $("btnExport").onclick = exportNote;
+  $("contentTop").onclick = () => $("content").scrollTo({ top: 0, behavior: "smooth" });
+  setupContentTop();
   $("btnLock").onclick = () => openPwdModal("manage");
   $("btnLogout").onclick = async (e) => {
     e.preventDefault();
@@ -548,6 +713,7 @@ function setupEditor() {
   $("fileInput").addEventListener("change", (e) => {
     for (const f of e.target.files) uploadFile(f, f.type.startsWith("image/"));
     e.target.value = "";
+    $("filesDrop").classList.add("hidden"); // 选完文件即收起拖放区
   });
 
   /* 附件面板本身也是拖放区：拖进来只存储，不往正文插引用 */
@@ -558,6 +724,7 @@ function setupEditor() {
     panel.addEventListener(ev, (e) => { e.preventDefault(); panel.classList.remove("dragging"); }));
   panel.addEventListener("drop", (e) => {
     for (const f of e.dataTransfer.files) uploadFile(f, f.type.startsWith("image/"), false);
+    $("filesDrop").classList.add("hidden");
   });
 
   /* 服务端已把已存在笔记的正文内嵌进 textarea：首屏立即渲染（库未就绪时按纯文本显示，
@@ -569,9 +736,11 @@ function setupEditor() {
 
   ta.addEventListener("input", () => {
     dirty = true;
-    setStatus("未保存…");
+    setStatus("未保存…", "dirty");
     clearTimeout(saveTimer);
     saveTimer = setTimeout(save, 2000);            // 2 秒无输入自动保存
+    clearTimeout(statTimer);
+    statTimer = setTimeout(updateStats, 400);      // 字数统计防抖，避免每次按键重排
     if (previewMode) {
       clearTimeout(renderTimer);
       renderTimer = setTimeout(render, 400);
@@ -593,9 +762,11 @@ function setupEditor() {
   setupToolbar();
   setupPwdModal();
   setupConflictModal();
-  setupDock();
+  setupMdToolbar();
+  setupTopbar();
+  setupPaneFade();
   setupAttachPanel();
-  $("mdToolbar").classList.toggle("hidden", plainMode);
+  syncMdToolbar();
   updateLockBtn();
 
   /* 悬停图片行：浮层直接显示图片和图片名 */
@@ -836,10 +1007,11 @@ async function load() {
     updateLockBtn();
     renderFiles(d.files || []);
     setStatus(d.exists ? "已加载" : "新笔记，首次保存后生效");
+    updateStats();
     if (d.exists) render();
     if (typeof d.ttl_hours === "number") applyTTL(d.ttl_hours);
   } catch {
-    setStatus("加载失败，请刷新重试");
+    setStatus("加载失败，请刷新重试", "error");
   }
 }
 
@@ -897,7 +1069,7 @@ async function save(force = false) {
     refreshFiles();
     return true;
   } catch (err) {
-    setStatus("保存失败！");
+    setStatus("保存失败！", "error");
     const msg = err.message || "未知错误";
     toast("保存失败：" + msg + (/上限|大小/.test(msg) ? "" : "（单条笔记上限 " + MAX_NOTE_MB + " MB）"));
     return false;
@@ -962,6 +1134,72 @@ function setupConflictModal() {
   };
   /* 把本地编辑内容复制到剪贴板留底 */
   $("btnConflictCopy").onclick = () => copyText($("content").value);
+}
+
+/* ---------- 顶栏视图切换：点胶囊文字=循环切换，点右下角小箭头=下拉选择 ---------- */
+function setupModeMenu() {
+  const menu = $("modeMenu"), btn = $("modeTag"), list = $("modeList");
+  if (!menu || !btn || !list) return;
+  const close = () => {
+    list.classList.add("hidden");
+    btn.setAttribute("aria-expanded", "false");
+  };
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    if (e.target.closest(".pill-chev")) {
+      const opening = list.classList.contains("hidden");
+      list.classList.toggle("hidden", !opening);
+      btn.setAttribute("aria-expanded", opening ? "true" : "false");
+    } else {
+      togglePreview(); // 点文字本体：编辑 → 分屏 → 预览 循环（纯文本模式下跳过预览）
+    }
+  };
+  list.addEventListener("click", (e) => {
+    const item = e.target.closest("button[data-mode]");
+    if (!item) return;
+    setPreviewMode(Number(item.dataset.mode));
+    close();
+    if (previewMode === 0) $("content").focus();
+  });
+  document.addEventListener("click", (e) => { if (!menu.contains(e.target)) close(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+}
+
+/* ---------- 编辑卡「编码」下拉：选择正文保存编码（Markdown 模式默认 UTF-8） ---------- */
+function setupEncodingMenu() {
+  const menu = $("encodingMenu"), btn = $("encodingBtn"), list = $("encodingList");
+  if (!menu || !btn || !list) return;
+  try { noteEncoding = localStorage.getItem("sznote-encoding") || noteEncoding; } catch { /* 隐私模式 */ }
+  if (!["utf8", "utf8bom", "utf16le"].includes(noteEncoding)) noteEncoding = "utf8";
+
+  const paint = () => {
+    list.querySelectorAll("button[data-enc]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.enc === noteEncoding);
+    });
+    btn.textContent = { utf8: "编码 UTF-8", utf8bom: "编码 BOM", utf16le: "编码 16LE" }[noteEncoding];
+  };
+  const close = () => {
+    list.classList.add("hidden");
+    btn.setAttribute("aria-expanded", "false");
+  };
+  paint();
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    const opening = list.classList.contains("hidden");
+    list.classList.toggle("hidden", !opening);
+    btn.setAttribute("aria-expanded", opening ? "true" : "false");
+  };
+  list.addEventListener("click", (e) => {
+    const item = e.target.closest("button[data-enc]");
+    if (!item) return;
+    noteEncoding = item.dataset.enc;
+    try { localStorage.setItem("sznote-encoding", noteEncoding); } catch { /* 隐私模式 */ }
+    paint();
+    toast("正文保存编码已设为 " + ({ utf8: "UTF-8", utf8bom: "UTF-8 BOM", utf16le: "UTF-16LE" })[noteEncoding]);
+    close();
+  });
+  document.addEventListener("click", (e) => { if (!menu.contains(e.target)) close(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
 }
 
 async function exportNote() {
@@ -1060,13 +1298,22 @@ function pwdFail(msg) {
   el.classList.remove("hidden");
 }
 
+/* 标题行右侧的状态徽标 + 两个主按钮的可用性，统一在这里画，
+   设置 / 更改 / 移除成功后立即重画，避免弹窗还开着时显示旧状态 */
+function paintPwdState() {
+  $("pwdState").textContent = noteHasPwd ? "当前状态：已设密码" : "当前状态：未设密码";
+  $("btnPwdSet").disabled = !!noteHasPwd;
+  $("btnPwdChange").disabled = !noteHasPwd;
+}
+
 function openPwdModal(mode, msg) {
   $("pwdUnlock").classList.toggle("hidden", mode !== "unlock");
   $("pwdManage").classList.toggle("hidden", mode !== "manage");
   $("pwdError").classList.add("hidden");
-  $("pwdState").textContent = noteHasPwd
-    ? "当前状态：已设密码（正文已加密落盘）"
-    : "当前状态：未设密码";
+  paintPwdState();
+  $("pwdNew").value = "";
+  $("pwdConfirm").value = "";
+  $("pwdOld").value = "";
   if (msg) pwdFail(msg);
   $("pwdMask").classList.remove("hidden");
   (mode === "unlock" ? $("pwdInput") : $("pwdNew")).focus();
@@ -1104,11 +1351,16 @@ function setupPwdModal() {
   $("btnPwdUnlock").onclick = unlock;
   $("pwdInput").addEventListener("keydown", (e) => { if (e.key === "Enter") unlock(); });
 
-  $("btnPwdSet").onclick = async () => {
+  const applyPwd = async (changing) => {
     const np = $("pwdNew").value;
     if (np.length < 4 || np.length > 128) { pwdFail("密码长度需 4–128 位"); return; }
+    if (np !== $("pwdConfirm").value) { pwdFail("两次输入的新密码不一致"); return; }
     const body = { action: "set", password: np };
-    if (noteHasPwd) body.current = $("pwdOld").value || notePwd;
+    if (changing) {
+      const cur = $("pwdOld").value || notePwd;
+      if (!cur) { pwdFail("请输入当前密码"); return; }
+      body.current = cur;
+    }
     const r = await fetch("/api/" + encodeURIComponent(slug) + "/password", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...pwdHeader() },
@@ -1119,7 +1371,9 @@ function setupPwdModal() {
       storePwd(np);
       noteHasPwd = true;
       $("pwdNew").value = "";
+      $("pwdConfirm").value = "";
       $("pwdOld").value = "";
+      paintPwdState();
       updateLockBtn();
       closePwdModal();
       // 服务端重加密正文时 rev 已递增，不同步会让下一次保存误报 409
@@ -1129,9 +1383,11 @@ function setupPwdModal() {
       setStatus("已保存 " + new Date().toLocaleTimeString());
       toast("已为该笔记设置密码，正文加密落盘");
     } else {
-      pwdFail(d.error || "设置失败（http " + r.status + "）");
+      pwdFail(d.error || "保存失败（http " + r.status + "）");
     }
   };
+  $("btnPwdSet").onclick = () => applyPwd(false);   // 首次设置：不需要当前密码
+  $("btnPwdChange").onclick = () => applyPwd(true); // 更改：必须校验当前密码
 
   $("btnPwdRemove").onclick = async () => {
     const cur = $("pwdOld").value || notePwd;
@@ -1146,7 +1402,10 @@ function setupPwdModal() {
       storePwd("");
       noteHasPwd = false;
       noteNtok = ""; // 密码已移除，令牌全部作废
+      $("pwdNew").value = "";
+      $("pwdConfirm").value = "";
       $("pwdOld").value = "";
+      paintPwdState();
       updateLockBtn();
       closePwdModal();
       load();
@@ -1167,7 +1426,8 @@ async function refreshFiles() {
 }
 
 function togglePreview() {
-  setPreviewMode((previewMode + 1) % 3);
+  /* 纯文本模式没有全屏预览，循环时跳过（编辑 → 分屏 → 编辑） */
+  setPreviewMode((previewMode + 1) % (plainMode ? 2 : 3));
   if (previewMode === 0) $("content").focus();
 }
 
@@ -1178,15 +1438,21 @@ function setPreviewMode(mode) {
   $("preview").classList.toggle("hidden", mode === 0);
   panes.classList.toggle("previewing", mode > 0);
   panes.classList.toggle("fullpreview", mode === 2);
-  $("mdToolbar").classList.toggle("hidden", mode === 2 || plainMode); // 全屏预览/纯文本时隐藏
-  /* 顶栏中间的模式指示（兼作切换按钮），颜色随状态变化 */
+  syncMdToolbar();   // 全屏预览/纯文本时隐藏，宽度不够也隐藏
+  syncContentTop();  // 编辑框右下角的回到顶部：切模式后重新判断显隐
+  /* 顶栏中间的下拉按钮：文案与配色仍随模式切换（动画不变），Ctrl+P 依旧循环 */
   const tag = $("modeTag");
-  tag.title = mode === 2 ? "返回编辑 (Ctrl+P)" : "预览：点一下分屏，再点一下全屏 (Ctrl+P)";
-  tag.classList.remove("hidden");
+  tag.title = "当前：" + ["编辑", "分屏", "预览"][mode] + " · 点文字循环切换，点小箭头可选（Ctrl+P 同样循环）";
+  const menu = $("modeMenu");
+  if (menu) menu.classList.remove("hidden");
   tag.classList.remove("mode-edit", "mode-split", "mode-preview");
-  if (mode === 0) { tag.textContent = "编辑"; tag.classList.add("mode-edit"); }
-  else if (mode === 1) { tag.textContent = "分屏"; tag.classList.add("mode-split"); }
-  else { tag.textContent = "预览"; tag.classList.add("mode-preview"); }
+  const tagText = $("modeTagText");
+  if (mode === 0) { tagText.textContent = "编辑"; tag.classList.add("mode-edit"); }
+  else if (mode === 1) { tagText.textContent = "分屏"; tag.classList.add("mode-split"); }
+  else { tagText.textContent = "预览"; tag.classList.add("mode-preview"); }
+  document.querySelectorAll("#modeList button[data-mode]").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.mode) === mode);
+  });
   if (mode > 0) render();
 }
 
@@ -1199,8 +1465,11 @@ function setPlain(on, persist = true) {
   btn.title = on
     ? "当前：纯文本模式（不解析 Markdown）。点击切回 Markdown"
     : "当前：Markdown 模式。点击切到纯文本模式（适合贴日志 / 命令 / 配置）";
-  $("plainHint").classList.toggle("hidden", !on);
-  $("mdToolbar").classList.toggle("hidden", !!on); // 纯文本模式下工具栏没有意义
+  syncMdToolbar(); // 纯文本模式下工具栏没有意义
+  /* 纯文本模式没有「预览」：下拉里藏掉该项；若正处于全屏预览则回到分屏 */
+  const previewItem = document.querySelector('#modeList button[data-mode="2"]');
+  if (previewItem) previewItem.classList.toggle("hidden", on);
+  if (on && previewMode === 2) setPreviewMode(1);
   $("preview").classList.toggle("plainmode", on);
   $("content").placeholder = on
     ? "纯文本模式：直接粘贴日志、命令或配置…（不解析 Markdown，原样保存）"
@@ -1210,7 +1479,7 @@ function setPlain(on, persist = true) {
 }
 
 async function uploadFile(file, isImage, insert = true) {
-  setStatus("上传中 " + file.name + "…");
+  setStatus("上传中 " + file.name + "…", "busy");
   const fd = new FormData();
   fd.append("file", file);
   try {
@@ -1235,12 +1504,23 @@ async function uploadFile(file, isImage, insert = true) {
     setStatus("上传完成");
     refreshFiles();
   } catch (err) {
-    setStatus("上传失败");
+    setStatus("上传失败", "error");
     toast("上传失败：" + (err.message || "未知错误"));
   }
 }
 
 const IMG_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i;
+const ARCHIVE_EXT = /\.(zip|rar|7z|tar|gz|bz2|xz)$/i;
+
+/* 附件类型 → 图标底色调 + 图标 + 角标文案（色调只影响小方块，不喧宾夺主） */
+function fileKind(name) {
+  const n = String(name).toLowerCase();
+  if (IMG_EXT.test(n)) return { cls: "fi-img", icon: "icon-image", label: "图片" };
+  if (/\.pdf$/.test(n)) return { cls: "fi-pdf", icon: "icon-note", label: "PDF" };
+  if (ARCHIVE_EXT.test(n)) return { cls: "fi-zip", icon: "icon-archive", label: "压缩包" };
+  const ext = (n.match(/\.([a-z0-9]{1,6})$/) || [])[1];
+  return { cls: "fi-file", icon: "icon-note", label: ext ? ext.toUpperCase() : "文件" };
+}
 
 function renderFiles(files) {
   const ul = $("fileList");
@@ -1250,7 +1530,9 @@ function renderFiles(files) {
   if (cnt) { cnt.textContent = String(files.length); cnt.hidden = !files.length; }
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
+    const kind = fileKind(f.name);
     const li = document.createElement("li");
+    li.className = "file-item";
     li.title = f.name; // 悬停显示完整文件名（mini 模式下唯一的文件名入口）
 
     /* 序号：面板拖到最窄时替代文件名显示 */
@@ -1259,7 +1541,7 @@ function renderFiles(files) {
     idx.textContent = (i + 1) + ".";
 
     let thumb;
-    if (IMG_EXT.test(f.name)) {
+    if (kind.cls === "fi-img") {
       thumb = document.createElement("img");
       thumb.className = "fthumb";
       thumb.src = tokUrl(f.url);
@@ -1269,34 +1551,42 @@ function renderFiles(files) {
       thumb.onclick = () => window.open(tokUrl(f.url), "_blank");
     } else {
       thumb = document.createElement("span");
-      thumb.className = "ficon";
-      thumb.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-note"></use></svg>';
+      thumb.className = "file-icon " + kind.cls;
+      thumb.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#' + kind.icon + '"></use></svg>';
     }
 
     /* 文件名：点击直接下载 */
+    const meta = document.createElement("div");
+    meta.className = "file-meta";
     const name = document.createElement("a");
-    name.className = "fname";
+    name.className = "file-name";
     name.textContent = f.name;
     name.href = tokUrl(f.url);
     name.setAttribute("download", f.name);
     name.title = "点击下载 " + f.name;
+    const sub = document.createElement("div");
+    sub.className = "file-sub";
+    sub.textContent = kind.label + " · " + fmtSize(f.size);
+    meta.append(name, sub);
 
-    const size = document.createElement("span");
-    size.className = "fsize";
-    size.textContent = fmtSize(f.size);
+    /* 操作：下载 / 删除（悬停才提亮，触屏常显） */
+    const acts = document.createElement("div");
+    acts.className = "file-actions";
 
-    /* 下载按钮 */
     const dl = document.createElement("a");
     dl.className = "fbtn";
-    dl.textContent = "⬇";
     dl.href = tokUrl(f.url);
     dl.setAttribute("download", f.name);
     dl.title = "下载 " + f.name;
+    dl.setAttribute("aria-label", "下载 " + f.name);
+    dl.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-download"></use></svg>';
 
     const del = document.createElement("button");
+    del.type = "button";
     del.className = "fbtn del";
-    del.textContent = "✕";
     del.title = "删除此附件";
+    del.setAttribute("aria-label", "删除 " + f.name);
+    del.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>';
     del.onclick = async () => {
       if (!confirm("删除附件 " + f.name + "？笔记正文中的引用会变成死链。")) return;
       const resp = await fetch("/api/" + encodeURIComponent(slug) + "/file/" + encodeURIComponent(f.name), { method: "DELETE", headers: pwdHeader() });
@@ -1309,7 +1599,8 @@ function renderFiles(files) {
       refreshFiles();
     };
 
-    li.append(idx, thumb, name, size, dl, del);
+    acts.append(dl, del);
+    li.append(idx, thumb, meta, acts);
     ul.appendChild(li);
   }
 }
