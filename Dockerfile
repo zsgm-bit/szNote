@@ -1,7 +1,7 @@
 # ---- 构建阶段：编译 Go 单二进制（纯标准库，无需联网拉依赖）----
 FROM golang:1.23-alpine AS build
 WORKDIR /src
-COPY go.mod main.go ./
+COPY go.mod *.go ./
 COPY static ./static
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /sznote .
 
