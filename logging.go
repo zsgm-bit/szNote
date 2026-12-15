@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 szNote authors <https://github.com/zsgm-bit/szNote>
-// 授权：MIT License（全文见 LICENSE）。
+// 授权：Apache License 2.0（全文见 LICENSE）。
 
 package main
 
@@ -188,17 +188,17 @@ type auditEvent struct {
 }
 
 type auditLogger struct {
-	ch       chan auditEvent
-	w        *rotatedWriter
-	key      []byte
-	kid      string // 密钥指纹（8 hex），用于识别密钥轮换
-	seq      uint64
-	prev     string // 上一条记录的 hash，构成哈希链
-	dropped  atomic.Uint64
-	writeErr atomic.Uint64
-	quit     chan struct{}
-	done     chan struct{}
-	stopOnce sync.Once
+	ch         chan auditEvent
+	w          *rotatedWriter
+	key        []byte
+	kid        string // 密钥指纹（8 hex），用于识别密钥轮换
+	seq        uint64
+	prev       string // 上一条记录的 hash，构成哈希链
+	dropped    atomic.Uint64
+	writeErr   atomic.Uint64
+	quit       chan struct{}
+	done       chan struct{}
+	stopOnce   sync.Once
 	flushEvery time.Duration
 }
 

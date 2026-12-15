@@ -231,7 +231,7 @@ jobs:
               echo
             fi
             cat <<'EOF'
-          **压缩包内含**：二进制 + `config.json`（默认配置，直接改这个）+ `config.example.json`（全字段注释模板）+ `README.md`（离线使用文档）+ `LICENSE`
+          **压缩包内含**：二进制 + `config.json`（默认配置，直接改这个）+ `config.example.json`（全字段注释模板）+ `README.md`（离线使用文档）+ `LICENSE` + `NOTICE` + `THIRD_PARTY_NOTICES.md`
 
           - 单二进制，无运行时依赖；解压即用
           - 首次运行：`./sznote -hash '你的密码'`，把输出整行填进 `config.json` 的 `server.password_hash`，再 `./sznote`
@@ -239,7 +239,7 @@ jobs:
           - Docker: `docker run -d -p 9720:9720 -v $PWD/data:/app/data ghcr.io/${{ github.repository }}:${{ github.ref_name }}`
           - 校验: `sha256sum -c checksums.txt`
 
-          授权：MIT License —— 可自由使用、修改、分发、商用，仅需保留版权与许可声明（见 LICENSE）。
+          授权：Apache License 2.0 —— 可自由使用、修改、分发、商用，需保留版权、许可与 NOTICE 声明（见 LICENSE、NOTICE）。
           EOF
           } > release-notes.md
           echo '----- release-notes.md -----'
@@ -248,14 +248,14 @@ jobs:
       - name: 打包
         run: |
           set -euo pipefail
-          # 分发物随附：许可文本（MIT 要求保留版权与许可声明）
+          # 分发物随附：许可文本（Apache-2.0 要求保留版权、许可与 NOTICE 声明）
           #              + 默认配置 config.json（解压即可改，程序只读这个文件名）
           #              + 配置模板 config.example.json（全字段中文注释）
           #              + README.md（离线可查的使用文档）。docs/ 里只有开发用截图，不进分发包
-          cp LICENSE config.example.json README.md dist/
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md config.example.json README.md dist/
           cp config.default.json dist/config.json
           cd dist
-          FILES="LICENSE config.json config.example.json README.md"
+          FILES="LICENSE NOTICE THIRD_PARTY_NOTICES.md config.json config.example.json README.md"
           for f in sznote_*; do
             case "$f" in
               *.tar.gz|*.zip) continue ;;   # 已打包产物，跳过（保证重复执行幂等）

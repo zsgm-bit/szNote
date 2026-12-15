@@ -1,7 +1,7 @@
 # szNote
 
 [![build](https://github.com/zsgm-bit/szNote/actions/workflows/build.yml/badge.svg)](https://github.com/zsgm-bit/szNote/actions/workflows/build.yml)
-[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 ![szNote 适合怎么用？](docs/scenarios.png)
 
@@ -13,7 +13,7 @@ szNote 是自托管的网页笔记服务，参考了 [note.ms](https://note.ms)�
 - 数据以文件形式持久化于 `./data` 目录，不使用数据库，容器重建后数据保留。
 - 每条笔记对应唯一 URL 路径，路径支持自定义。
 - 支持站点级密码与笔记级密码，笔记正文可采用 AES-256-GCM 加密存储。
-- 采用 MIT 许可证。
+- 采用 Apache License 2.0。
 
 ## 二、用途与应用场景
 
@@ -280,4 +280,4 @@ Dockerfile / docker-compose.yml / Makefile
 
 ## 许可
 
-MIT License，使用时保留版权与许可声明。
+Apache License 2.0，使用时保留版权、许可与 NOTICE 声明（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。

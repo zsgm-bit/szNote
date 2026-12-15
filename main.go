@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 szNote authors <https://github.com/zsgm-bit/szNote>
-// 授权：MIT License（全文见 LICENSE）。
+// 授权：Apache License 2.0（全文见 LICENSE）。
 
 package main
 

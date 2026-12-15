@@ -1,6 +1,6 @@
 # 第三方组件声明 / Third-Party Notices
 
-szNote 本体（Go 后端、前端逻辑、样式）为原创代码，采用 MIT License（见 [LICENSE](LICENSE)）。
+szNote 本体（Go 后端、前端逻辑、样式）为原创代码，采用 Apache License 2.0（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。
 前端内嵌了以下第三方库（随二进制一起分发，未做修改）：
 
 | 组件 | 版本 | 许可 | 用途 | 主页 |
