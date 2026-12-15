@@ -84,8 +84,9 @@ type fileConfig struct {
 		ExtWhitelist []string `json:"ext_whitelist"`  // 允许中转的扩展名（服务器不解包，仅按扩展名+魔数识别）
 	} `json:"transfer"`
 	Policy struct {
-		DefaultTTLHours int `json:"default_ttl_hours"`
-		RateKBPS        int `json:"rate_kbps"`
+		DefaultTTLHours int  `json:"default_ttl_hours"`
+		RateKBPS        int  `json:"rate_kbps"`
+		RenewByAccess   bool `json:"renew_by_access"` // true=最后访问时间续期（旧行为）；false=创建时间硬到期（默认）
 	} `json:"policy"`
 	Security struct {
 		MaxLoginAttempts int      `json:"max_login_attempts"`
@@ -149,6 +150,7 @@ type hotConfig struct {
 	maxNoteTotal    int64         // 单笔记含附件总上限
 	inlinePreviewKB int           // 文本附件在线预览上限（KB）
 	ttl             time.Duration // 默认有效期
+	renewByAccess   bool          // true=访问时间续期（旧行为）；false=创建时间硬到期，到期必删（默认）
 
 	transferEnabled bool          // 文件互传（中转）总开关
 	trMaxFile       int64         // 单个中转文件上限
@@ -225,6 +227,7 @@ func defaultConfig() fileConfig {
 	cfg.Transfer.ExtWhitelist = []string{".zip"}
 	cfg.Policy.DefaultTTLHours = 24
 	cfg.Policy.RateKBPS = 100
+	cfg.Policy.RenewByAccess = false // 默认硬到期：到期必删，访问不续期
 	cfg.Security.MaxLoginAttempts = 5
 	cfg.Security.LockMinutes = 10
 	cfg.Security.TrustedProxies = []string{"127.0.0.1", "::1"} // 默认只信任本机反代
@@ -293,6 +296,7 @@ func loadConfig(initial bool) bool {
 		inlinePreviewKB:    fc.Storage.InlinePreviewKB,
 		ttl:                time.Duration(fc.Policy.DefaultTTLHours) * time.Hour,
 		rateKBPS:           fc.Policy.RateKBPS,
+		renewByAccess:      fc.Policy.RenewByAccess,
 		transferEnabled:    fc.Transfer.Enabled,
 		trMaxFile:          int64(fc.Transfer.MaxFileMB) << 20,
 		trUpKBPS:           fc.Transfer.UpKBPS,
@@ -335,6 +339,9 @@ func loadConfig(initial bool) bool {
 	}
 	if n, ok := envIntSet("SZN_TTL_HOURS"); ok {
 		h.ttl = time.Duration(n) * time.Hour
+	}
+	if n, ok := envIntSet("SZN_RENEW_BY_ACCESS"); ok {
+		h.renewByAccess = n != 0
 	}
 	if n, ok := envIntSet("SZN_RATE_KBPS"); ok {
 		h.rateKBPS = n
@@ -470,6 +477,9 @@ type noteMeta struct {
 	Plain    bool   `json:"plain,omitempty"`
 	PwdHash  string `json:"pwd_hash,omitempty"`
 	Rev      uint64 `json:"rev,omitempty"`
+	// CreatedAt: 创建时间（Unix 毫秒），硬到期模式的唯一基准；访问与下载都不改变它。
+	// 旧数据该字段为 0，按 note.md / 目录 mtime + TTL 兜底，下一次写入时自动补齐。
+	CreatedAt int64 `json:"created_at,omitempty"`
 }
 
 func loadMeta(slug string) (noteMeta, bool) {
@@ -506,6 +516,34 @@ func ttlFor(slug string) time.Duration {
 	return cfg().ttl // 全局默认 default_ttl_hours
 }
 
+// expiryTime 返回一条笔记的到期时间（Unix 毫秒）。
+// 默认（renew_by_access=false）：以 meta.created_at 为基准 + TTL，访问/下载/导出一律不续期，
+// 到期即删。旧数据没有 created_at 时退化为 note.md / 目录 mtime，避免升级瞬间误删历史笔记；
+// 下一次成功写入会补上 created_at，之后进入硬到期口径。
+// 开关打开（renew_by_access=true）：恢复旧行为，以最后使用时间 + TTL 为准。
+func expiryTime(slug string, m noteMeta, fi os.FileInfo, di os.FileInfo) time.Time {
+	ttl := ttlFor(slug)
+	if cfg().renewByAccess {
+		if fi != nil {
+			return fi.ModTime().Add(ttl)
+		}
+		if di != nil {
+			return di.ModTime().Add(ttl)
+		}
+		return time.Now().Add(ttl)
+	}
+	if m.CreatedAt > 0 {
+		return time.UnixMilli(m.CreatedAt).Add(ttl)
+	}
+	if fi != nil {
+		return fi.ModTime().Add(ttl)
+	}
+	if di != nil {
+		return di.ModTime().Add(ttl)
+	}
+	return time.Now().Add(ttl)
+}
+
 // safeName 清洗上传文件名：去掉路径部分、控制字符与 Windows 非法字符
 func safeName(name string) string {
 	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
@@ -529,9 +567,57 @@ func safeName(name string) string {
 	return name
 }
 
+// purgeExpired 在访问入口即时删除到期笔记（正文 + 附件 + 历史整目录），
+// 保证「到期必删」无需等 janitor 的 5 分钟周期。与写入互斥，锁内二次复查防竞态。
+func purgeExpired(slug string) bool {
+	if slug == "" || !validSlug(slug) {
+		return false
+	}
+	m, _ := loadMeta(slug)
+	np, dp := notePath(slug), noteDir(slug)
+	fi, err := os.Stat(np)
+	if err != nil {
+		fi = nil
+	}
+	di, err := os.Stat(dp)
+	if err != nil {
+		di = nil
+	}
+	if fi == nil && di == nil {
+		return false
+	}
+	if time.Now().Before(expiryTime(slug, m, fi, di)) {
+		return false
+	}
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	m, _ = loadMeta(slug)
+	fi, err = os.Stat(np)
+	if err != nil {
+		fi = nil
+	}
+	di, err = os.Stat(dp)
+	if err != nil {
+		di = nil
+	}
+	if fi == nil && di == nil {
+		return false
+	}
+	if time.Now().Before(expiryTime(slug, m, fi, di)) {
+		return false
+	}
+	log.Printf("cleanup: removed /%s on access (expired)", slug)
+	_ = os.RemoveAll(dp)
+	return true
+}
+
 // touch 更新笔记的“最后使用时间”：优先以 note.md 的修改时间记账（重启不丢）；
-// 没有正文的纯附件笔记退化为更新目录 mtime，保证与清理口径一致
+// 没有正文的纯附件笔记退化为更新目录 mtime，保证与清理口径一致。
+// 硬到期模式（默认）下完全不记账：读、下载、导出都不会让笔记续命。
 func touch(slug string) {
+	if !cfg().renewByAccess {
+		return
+	}
 	p := notePath(slug)
 	now := time.Now()
 	if _, err := os.Stat(p); err == nil {
@@ -889,6 +975,15 @@ func persistNote(slug string, content []byte, ttlHours *int, plain *bool) error 
 	if m.TTLHours == 0 { // 还没设过有效期：落成全局默认，避免 0 被当成无效值
 		m.TTLHours = int(c.ttl.Hours())
 	}
+	// 创建时间只写一次：硬到期基准。已有正文但无 created_at 的旧数据用其 mtime 兜底，
+	// 避免升级后立刻按「现在起算」而凭空续命（那会违背到期必删）。
+	if m.CreatedAt == 0 {
+		if fi, err := os.Stat(notePath(slug)); err == nil {
+			m.CreatedAt = fi.ModTime().UnixMilli()
+		} else {
+			m.CreatedAt = time.Now().UnixMilli()
+		}
+	}
 	m.Rev++
 	mb, err := json.Marshal(m)
 	if err != nil {
@@ -952,21 +1047,35 @@ func getNoteRaw(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 
-// PUT|POST /api/{slug}/raw 与 PUT /{slug} —— 请求体即正文原文，无需 JSON 包装：
+// PUT|POST /api/{slug}/raw 与 PUT|POST /{slug} —— 请求体即正文原文，无需 JSON 包装。
+// PUT = 整篇覆盖（向后兼容原有 CLI 语义）；POST = 在现有正文上追加 / 行级编辑：
 //
-//	curl -T 1.txt http://host:8080/api/mynote/raw          # 上传文件
-//	cat 1.txt | curl -T - http://host:8080/api/mynote/raw  # 管道写入
-//	echo hi | curl --data-binary @- -X POST http://host:8080/api/mynote/raw
+//	curl -T 1.txt http://host:8080/api/mynote/raw          # PUT 覆盖（curl -T 默认 PUT）
+//	cat 1.txt | curl -T - http://host:8080/api/mynote/raw  # 管道覆盖
+//	echo hi | curl --data-binary @- -X POST http://host:8080/api/mynote/raw            # POST 末尾追加
+//	curl -X POST --data-binary @- http://host:8080/api/mynote/raw?op=insert\&line=3     # 插到第 3 行前
+//	curl -X POST --data-binary @- http://host:8080/api/mynote/raw?op=replace\&line=3    # 替换第 3 行
+//	curl -X POST http://host:8080/api/mynote/raw?op=delete\&line=3                       # 删除第 3 行
 //	curl -T 1.txt "http://host:8080/mynote?ttl=168"        # 路径别名 + 可选参数
 //	curl -D- -o /dev/null http://host:8080/api/mynote/raw  # 读回 X-Note-Rev 再条件写
 //	curl -T 1.txt "http://host:8080/api/mynote/raw?rev=3"  # 软锁：版本不符返回 409
 //	curl -T 1.txt "http://host:8080/api/mynote/raw?rev=3&force=1"  # 确认覆盖（旧版入历史）
 //
+// POST 的 op（省略 = append 末尾追加，原样拼接不加换行）：
+//
+//	append          将请求体字节接在正文末尾
+//	insert&line=N   在第 N 行之前插入请求体作为新行（N=1 插到最前；N 超出末尾则追加）
+//	replace&line=N  用请求体替换第 N 行；delete&line=N 删除第 N 行（请求体忽略）
+//
+// 行号从 1 起，按 \n 切分，保留行尾 \r（CRLF 文本整行操作不会拆散 \r\n）。
+// 越界（line<1 或 replace/delete 超过现有行数）返回 400 且不改动正文。
+// 加密笔记：读现有正文先解密，改完再统一加密落盘；密码在写锁内重查（同 prepareBodyForWrite）。
+//
 // 可选查询参数：ttl=24|72|120|168（天×24）、plain=true|false、
-// rev=N（软锁，评审：与 JSON 保存同语义，不符返回 409 + X-Note-Rev 头；
+// rev=N（软锁，与 JSON 保存同语义，不符返回 409 + X-Note-Rev 头；
 // 配 force=1 表示知晓冲突仍覆盖）、force=1（不带 rev 时无意义，缺省即覆盖）；
 // 正文版本可由 GET raw 的 X-Note-Rev 响应头取得。缺省 = 不修改
-//（新笔记沿用全局默认）。响应为 {"ok":true,"slug":...,"bytes":...,"rev":...}。
+// （新笔记沿用全局默认）。响应为 {"ok":true,"slug":...,"bytes":...,"rev":...,"op":...}。
 func saveNoteRaw(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	if !validSlug(slug) {
@@ -984,6 +1093,32 @@ func saveNoteRaw(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusRequestEntityTooLarge,
 			fmt.Sprintf("正文超过上限（%d MB）", c.maxNote>>20))
 		return
+	}
+	// POST 的行级操作：校验 op / line，PUT 忽略这两个参数（保持覆盖语义）。
+	op := "overwrite"
+	line := 0
+	if r.Method == http.MethodPost {
+		op = r.URL.Query().Get("op")
+		if op == "" {
+			op = "append"
+		}
+		switch op {
+		case "append", "insert", "replace", "delete":
+		default:
+			fail(w, http.StatusBadRequest, "op 只能是 append / insert / replace / delete")
+			return
+		}
+		if q := r.URL.Query().Get("line"); q != "" {
+			line, err = strconv.Atoi(q)
+			if err != nil || line < 1 {
+				fail(w, http.StatusBadRequest, "line 须为从 1 起的正整数")
+				return
+			}
+		}
+		if (op == "insert" || op == "replace" || op == "delete") && line == 0 {
+			fail(w, http.StatusBadRequest, op+" 操作须提供 line=N（从 1 起）")
+			return
+		}
 	}
 	var ttlHours *int
 	if q := r.URL.Query().Get("ttl"); q != "" {
@@ -1038,6 +1173,31 @@ func saveNoteRaw(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// POST 追加 / 行级编辑：锁内读出现有正文明文，与请求体合并成新正文。
+	// 这一步必须在 prepareBodyForWrite 之前完成——后者重读 meta 校验密码，
+	// 而解密旧正文同样要用当前密码；两条路径共用同一把写锁，状态一致。
+	if op != "overwrite" {
+		plain0, rerr := readCurrentPlain(slug, password)
+		if rerr != nil {
+			if errors.Is(rerr, errNotePwdChanged) {
+				fail(w, http.StatusConflict, "笔记密码已变更，请刷新后重新解锁")
+			} else {
+				log.Printf("note /%s: read current body failed: %v", slug, rerr)
+				fail(w, http.StatusInternalServerError, "读取现有正文失败")
+			}
+			return
+		}
+		content, err = applyLineOp(plain0, content, op, line)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if int64(len(content)) > c.maxNote {
+			fail(w, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("合并后正文超过上限（%d MB）", c.maxNote>>20))
+			return
+		}
+	}
 	// 锁内无条件重查保护状态与密码有效性（prepareBodyForWrite 内部重读 meta，评审 P2-3）
 	enc, eerr := prepareBodyForWrite(slug, password, content)
 	if eerr != nil {
@@ -1050,7 +1210,7 @@ func saveNoteRaw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if snapshot {
-		snapshotHistory(slug, password, content) // 强制覆盖语义（CLI/管道或 force=1）：旧正文入历史（best-effort）
+		snapshotHistory(slug, password, content) // 旧正文入历史（best-effort）
 	}
 	content = enc
 	if err := persistNote(slug, content, ttlHours, plain); err != nil {
@@ -1059,7 +1219,72 @@ func saveNoteRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	m, _ := loadMeta(slug)
 	w.Header().Set("X-Note-Rev", strconv.FormatUint(m.Rev, 10))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "slug": slug, "bytes": len(content), "rev": m.Rev})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "slug": slug, "bytes": len(content), "rev": m.Rev, "op": op,
+	})
+}
+
+// readCurrentPlain 读取笔记当前正文明文（写锁内调用）。保护笔记用 password 解密，
+// 锁内重查 meta 密码哈希，防止鉴权后拿锁前密码被改导致用旧密钥误读（同 prepareBodyForWrite）。
+// 笔记不存在返回空正文（首次追加 = 直接写入请求体）。
+func readCurrentPlain(slug, password string) ([]byte, error) {
+	b, err := os.ReadFile(notePath(slug))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	m, _ := loadMeta(slug)
+	if m.PwdHash == "" {
+		return b, nil
+	}
+	if !verifyHash(password, m.PwdHash) {
+		return nil, errNotePwdChanged
+	}
+	return decryptBody(password, b)
+}
+
+// applyLineOp 对现有正文应用 POST 操作，返回新正文。行号从 1 起，按 \n 切分。
+// 原样拼接：不自动补换行，调用方要换行就自己在请求体里带。
+// insert&line=N 在第 N 行前插入请求体；N 超过行数+1 视为追加到末尾。
+// replace&line=N 用请求体替换第 N 行；delete&line=N 删除第 N 行（忽略请求体）。
+// 保留每行行尾的 \r，CRLF 文本整行操作不会拆散。
+func applyLineOp(cur, body []byte, op string, line int) ([]byte, error) {
+	if op == "append" {
+		out := make([]byte, 0, len(cur)+len(body))
+		out = append(out, cur...)
+		out = append(out, body...)
+		return out, nil
+	}
+	// strings.Split 对空串返回 [""]，行数按 1 计（空笔记有一空行），replace/delete 可作用于它。
+	lines := strings.Split(string(cur), "\n")
+	n := len(lines)
+	switch op {
+	case "insert":
+		if line > n+1 {
+			line = n + 1 // 越界即追加到末尾（idx=n 时 lines[:n]+body+lines[n:]）
+		}
+		idx := line - 1 // 0..n
+		out := make([]string, 0, n+1)
+		out = append(out, lines[:idx]...)
+		out = append(out, string(body))
+		out = append(out, lines[idx:]...)
+		return []byte(strings.Join(out, "\n")), nil
+	case "replace":
+		if line > n {
+			return nil, fmt.Errorf("行号 %d 超出范围（当前共 %d 行）", line, n)
+		}
+		lines[line-1] = string(body)
+		return []byte(strings.Join(lines, "\n")), nil
+	case "delete":
+		if line > n {
+			return nil, fmt.Errorf("行号 %d 超出范围（当前共 %d 行）", line, n)
+		}
+		out := append(lines[:line-1], lines[line:]...)
+		return []byte(strings.Join(out, "\n")), nil
+	}
+	return nil, fmt.Errorf("未知操作: %s", op)
 }
 
 // noteTreeSize 笔记目录整棵树的文件总大小（正文 + 附件 + history），失败按已统计部分返回。
@@ -1852,6 +2077,11 @@ func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			fail(w, http.StatusForbidden, "已拒绝跨站请求")
 			return
 		}
+		// 到期即删的即时入口：任意笔记请求进来先判定到期，不等 janitor 的 5 分钟周期。
+		// 对写入路径同样生效——浏览 / 下载不会续期（默认），到期后重新写会当新笔记创建。
+		if slug := r.PathValue("slug"); slug != "" {
+			purgeExpired(slug)
+		}
 		if !cfg().authOn || validSession(r) {
 			next(w, r)
 			return
@@ -2036,9 +2266,12 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.PwdHash = hash
-		m.Rev++ // 正文被重新加密写入：与 persistNote 一样递增 rev，避免旧客户端绕过软锁
+		m.Rev++              // 正文被重新加密写入：与 persistNote 一样递增 rev，避免旧客户端绕过软锁
 		if m.TTLHours == 0 { // 与 persistNote 同规则：0 会 ttlFor 被当无效值按 7 天，落成全局默认
 			m.TTLHours = int(cfg().ttl.Hours())
+		}
+		if m.CreatedAt == 0 { // 仅设密码也可能创建笔记，同样落硬到期基准
+			m.CreatedAt = time.Now().UnixMilli()
 		}
 		mb, merr := json.Marshal(m)
 		if merr != nil {
@@ -2068,6 +2301,9 @@ func setNotePassword(w http.ResponseWriter, r *http.Request) {
 	m.Rev++ // 正文被解密还原写入：同样递增 rev
 	if m.TTLHours == 0 {
 		m.TTLHours = int(cfg().ttl.Hours())
+	}
+	if m.CreatedAt == 0 {
+		m.CreatedAt = time.Now().UnixMilli()
 	}
 	mb, merr := json.Marshal(m)
 	if merr != nil {
@@ -3170,10 +3406,12 @@ func sessionProbe(w http.ResponseWriter, _ *http.Request) {
 func health(w http.ResponseWriter, _ *http.Request) {
 	c := cfg()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"auth":        c.authOn,
-		"max_note_mb": c.maxNote >> 20,
-		"max_file_mb": c.maxFile >> 20,
+		"ok":                true,
+		"auth":              c.authOn,
+		"max_note_mb":       c.maxNote >> 20,
+		"max_file_mb":       c.maxFile >> 20,
+		"renew_by_access":   c.renewByAccess,
+		"default_ttl_hours": int(c.ttl.Hours()),
 		"transfer": map[string]any{
 			"enabled":     c.transferEnabled,
 			"max_file_mb": c.trMaxFile >> 20,
@@ -3232,6 +3470,7 @@ func cleanOnce() {
 	if err != nil {
 		return
 	}
+	now := time.Now()
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -3239,23 +3478,30 @@ func cleanOnce() {
 		slug := e.Name()
 		dir := filepath.Join(notesRoot(), slug)
 		np := filepath.Join(dir, noteFile)
-		info, err := os.Stat(np)
+		m, _ := loadMeta(slug)
+		fi, err := os.Stat(np)
 		if err != nil {
-			// 没有 note.md 的纯附件目录：按目录 mtime + 该笔记自身 meta 的 TTL 判断
-			// （与正文笔记同一口径，避免“先拖附件未存正文”的笔记提前被全局默认清掉）
-			if di, err2 := e.Info(); err2 == nil && time.Since(di.ModTime()) > ttlFor(slug) {
-				log.Printf("cleanup: removed empty dir %s", slug)
-				_ = os.RemoveAll(dir)
-			}
-			continue
+			fi = nil
 		}
-		noteTTL := ttlFor(slug)
-		if time.Since(info.ModTime()) > noteTTL {
+		di, err2 := e.Info() // 没有正文的纯附件目录用目录 mtime 兜底
+		if err2 != nil {
+			di = nil
+		}
+		if !now.Before(expiryTime(slug, m, fi, di)) {
 			// 与写入操作互斥，避免删到正在保存的笔记
 			writeMu.Lock()
-			if fi, err := os.Stat(np); err == nil && time.Since(fi.ModTime()) > noteTTL {
-				log.Printf("cleanup: removed /%s (idle over %v)", slug, noteTTL)
-				_ = os.RemoveAll(dir)
+			m2, _ := loadMeta(slug)
+			fi2, err := os.Stat(np)
+			if err != nil {
+				fi2 = nil
+			}
+			di2, err := os.Stat(dir)
+			if err != nil {
+				di2 = nil
+			}
+			if !time.Now().Before(expiryTime(slug, m2, fi2, di2)) {
+				log.Printf("cleanup: removed /%s (expired)", slug)
+				_ = os.RemoveAll(dir) // 正文、附件、历史一并删除
 			}
 			writeMu.Unlock()
 		}
@@ -3411,6 +3657,12 @@ func rateLimit(next http.Handler) http.Handler {
 // ---------- 入口 ----------
 
 func main() {
+	// sznote -version：打印当前版本（CI 通过 -ldflags 注入 appVersion）
+	if len(os.Args) > 1 && os.Args[1] == "-version" {
+		printVersion()
+		return
+	}
+
 	// sznote -hash <密码>：生成 PBKDF2 哈希，填入 config.json 的 server.password_hash
 	if len(os.Args) > 1 && os.Args[1] == "-hash" {
 		if len(os.Args) < 3 {
@@ -3499,6 +3751,8 @@ func main() {
 		http.ServeFileFS(w, r, staticFS, "static/"+p)
 	})
 	mux.HandleFunc("GET /api/health", health)
+	mux.HandleFunc("GET /api/version", apiVersion) // 公开：首页/编辑器显示更新提示（只含公开发布信息）
+	mux.HandleFunc("POST /api/update", requireAuth(requireSameOrigin(apiUpdate)))
 	mux.HandleFunc("POST /api/login", requireSameOrigin(login))
 	mux.HandleFunc("POST /api/logout", requireSameOrigin(logout))
 	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
@@ -3511,12 +3765,13 @@ func main() {
 	mux.HandleFunc("GET /api/{slug}", requireAuth(getNote))
 	mux.HandleFunc("PUT /api/{slug}", requireAuth(saveNote))
 	// 纯文本 API（curl / Linux CLI 友好）：/api/{slug}/raw 读写正文，
-	// PUT /{slug} 为写入路径别名（读取不设 /{slug}/raw 别名——与 /static/ 子树路由冲突），
-	// 详见 getNoteRaw/saveNoteRaw 注释
+	// PUT /{slug}（覆盖）与 POST /{slug}（追加）为写入路径别名
+	//（读取不设 /{slug}/raw 别名——与 /static/ 子树路由冲突），详见 getNoteRaw/saveNoteRaw 注释
 	mux.HandleFunc("GET /api/{slug}/raw", requireAuth(getNoteRaw))
 	mux.HandleFunc("PUT /api/{slug}/raw", requireAuth(saveNoteRaw))
 	mux.HandleFunc("POST /api/{slug}/raw", requireAuth(saveNoteRaw))
 	mux.HandleFunc("PUT /{slug}", requireAuth(saveNoteRaw))
+	mux.HandleFunc("POST /{slug}", requireAuth(saveNoteRaw))
 	mux.HandleFunc("POST /api/{slug}/upload", requireAuth(upload))
 	mux.HandleFunc("POST /api/{slug}/password", requireAuth(setNotePassword))
 	mux.HandleFunc("GET /api/{slug}/export", requireAuth(exportZip))
@@ -3539,8 +3794,12 @@ func main() {
 	go configWatcher()
 
 	log.Printf("szNote started: http://0.0.0.0:%s  config=%s", port, configPath)
-	log.Printf("  data dir=%s  default ttl=%v  note limit=%dMB  file limit=%dMB  per-note total=%dMB",
-		dataDir, start.ttl, start.maxNote>>20, start.maxFile>>20, start.maxNoteTotal>>20)
+	expiryMode := "hard (expires on schedule; access does not renew)"
+	if start.renewByAccess {
+		expiryMode = "rolling (access renews TTL)"
+	}
+	log.Printf("  data dir=%s  default ttl=%v  expiry=%s  note limit=%dMB  file limit=%dMB  per-note total=%dMB",
+		dataDir, start.ttl, expiryMode, start.maxNote>>20, start.maxFile>>20, start.maxNoteTotal>>20)
 	if start.rateKBPS > 0 {
 		log.Printf("  download throttle=%d KB/s per connection (0=off)  text preview limit=%dKB", start.rateKBPS, start.inlinePreviewKB)
 	} else {
@@ -3570,6 +3829,7 @@ func main() {
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
+	httpServer = srv // 供 /api/update 在守护脚本接管后关闭当前进程
 	installSignalHandler(srv)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		stopAudit()
@@ -3605,8 +3865,8 @@ func configWatcher() {
 		if old == neu {
 			continue
 		}
-		log.Printf("config reloaded: ttl=%v note=%dMB file=%dMB preview=%dKB throttle=%dKB/s rate=%.0frps relay=%v(up=%dKB/s down=%dKB/s) auth=%v anon=%v (port/data_dir unchanged, restart to apply)",
-			neu.ttl, neu.maxNote>>20, neu.maxFile>>20, neu.inlinePreviewKB, neu.rateKBPS, neu.rateRPS,
+		log.Printf("config reloaded: ttl=%v renew_on_access=%v note=%dMB file=%dMB preview=%dKB throttle=%dKB/s rate=%.0frps relay=%v(up=%dKB/s down=%dKB/s) auth=%v anon=%v (port/data_dir unchanged, restart to apply)",
+			neu.ttl, neu.renewByAccess, neu.maxNote>>20, neu.maxFile>>20, neu.inlinePreviewKB, neu.rateKBPS, neu.rateRPS,
 			neu.transferEnabled, neu.trUpKBPS, neu.trDownKBPS, neu.authOn, neu.allowAnonymous)
 	}
 }

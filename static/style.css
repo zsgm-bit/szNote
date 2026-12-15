@@ -1306,6 +1306,42 @@ code, .mono { font-family: var(--font-mono); }
 .conflict-actions .ghost { background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); color: var(--text-2); }
 .conflict-actions .ghost:hover { background: var(--surface-subtle); box-shadow: inset 0 0 0 1px var(--border-strong); color: var(--text-1); }
 
+/* 新版本更新：顶栏图标带提示点；首页入口是低调的文字按钮 */
+#btnUpdate { position: relative; }
+.update-dot {
+  position: absolute; top: 6px; right: 6px; width: 7px; height: 7px;
+  border-radius: 50%; background: var(--danger); box-shadow: 0 0 0 2px var(--surface);
+}
+#btnUpdate.has-update .update-dot { display: block; }
+#btnUpdate .update-dot { display: none; }
+.home-update {
+  display: inline-flex; align-items: center; gap: 6px; margin-top: 18px;
+  padding: 6px 10px; border: 0; border-radius: 8px; background: var(--surface-subtle);
+  color: var(--text-3); font-size: 12px; cursor: pointer;
+}
+.home-update:hover { background: var(--primary-soft); color: var(--primary-hover); }
+.home-update-new { color: var(--primary-hover); font-weight: 650; }
+
+/* 更新弹窗：说明区 + 操作区 */
+#updateMask .modal { width: min(100%, 520px); padding-bottom: 16px; }
+#updateClose { width: 32px; min-height: 32px; padding: 0; background: transparent; box-shadow: none; color: var(--text-3); }
+#updateClose:hover { background: var(--surface-subtle); box-shadow: none; color: var(--text-1); }
+#updateBody { padding: 18px 20px 0; }
+#updateState { margin: 0 0 10px; font-size: 13px; line-height: 1.6; }
+#updateGuide { margin: 0 0 10px; font-size: 13px; line-height: 1.6; }
+.update-notes {
+  max-height: 220px; margin: 12px 0 0; padding: 12px; overflow: auto;
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--surface-subtle); color: var(--text-2);
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 20px 0; }
+.update-actions > * { flex: 1; min-width: 110px; min-height: 38px; padding: 0 12px; }
+.update-actions .ghost { background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); color: var(--text-2); }
+.update-actions .ghost:hover { background: var(--surface-subtle); box-shadow: inset 0 0 0 1px var(--border-strong); color: var(--text-1); }
+.link-btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+
 /* 文件互传 */
 #swapMask .modal { padding-bottom: 16px; }
 #paneSend, #paneRecv { padding: 22px 20px 24px; }

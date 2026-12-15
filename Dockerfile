@@ -3,7 +3,8 @@ FROM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod *.go ./
 COPY static ./static
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /sznote .
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o /sznote .
 
 # ---- 运行阶段：极小镜像 ----
 FROM alpine:3.20

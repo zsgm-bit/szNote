@@ -24,7 +24,8 @@
   },
   "policy": {
     "default_ttl_hours": 24,
-    "rate_kbps": 100
+    "rate_kbps": 100,
+    "renew_by_access": false
   },
   "security": {
     "max_login_attempts": 5,

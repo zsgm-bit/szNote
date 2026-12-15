@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>szNote 附件框 · 独立组件 Demo（可照抄 / 可分享）</title>
+<!--
+  ============================================================================
+  szNote 附件框 · 独立组件 Demo
+  ----------------------------------------------------------------------------
+  · 单文件、零依赖：图标 / 变量 / 样式 / 脚本全部内嵌，双击浏览器即可运行。
+  · 想照抄：复制「【组件】…起」到「【组件】…止」三段（样式 / 结构 / 脚本），
+    然后删掉所有「【DEMO ONLY】」段落即可。
+  · 想分享：把这一个 .html 文件发给对方即可，无需服务器、无需构建。
+  · 窄屏说明：组件用 @media(max-width:900px) 响应真实窄屏；顶部「模拟窄屏」
+    按钮是 DEMO ONLY 的辅助钩子（body.demo-narrow + isNarrow 覆盖），照抄可删。
+  版本：_v20261209165156
+  ============================================================================
+-->
+<style>
+/* ======================== 【组件】样式 · 起 ======================== */
+:root{
+  --surface:#ffffff; --surface-subtle:#f7f8fa; --surface-hover:#f1f2f4;
+  --text-1:#1a1d24; --text-2:#5a616e; --text-3:#9aa1ad;
+  --border:#e8eaef; --border-strong:#d9dce3;
+  --primary:#6366f1; --primary-hover:#4f46e5;
+  --primary-soft:#eef0ff; --primary-border:#c7cbfb;
+  --orange:#ea8a12; --orange-soft:#fff7ed;
+  --r-sm:8px; --r-md:12px; --duration:140ms;
+  --shadow-card:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.07);
+}
+.hidden,[hidden]{display:none!important;}
+.icon{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;
+  stroke-linecap:round;stroke-linejoin:round;display:block;}
+
+/* 遮罩 */
+.scrim{position:fixed;inset:0;z-index:55;background:rgba(16,24,40,.34);
+  opacity:0;pointer-events:none;transition:opacity .18s ease;}
+.scrim.show{opacity:1;pointer-events:auto;}
+
+/* 面板本体（三态由 .closed / .overlay 驱动） */
+#filesPanel{display:flex;flex:0 0 auto;flex-direction:column;
+  width:var(--filesw,260px);min-width:44px;max-width:42vw;min-height:0;
+  overflow:hidden;border:1px solid var(--border);border-radius:var(--r-md);
+  background:var(--surface);box-shadow:var(--shadow-card);}
+#filesPanel.dragging{border-color:var(--primary);}
+#filesPanel.closed{display:none;}
+#filesPanel.overlay{position:absolute;top:10px;right:10px;bottom:10px;z-index:20;
+  box-shadow:-8px 0 24px rgba(16,24,40,.16);}
+
+/* 头部：标题|计数|弹簧|上传|钉住|分割线|收起 */
+.attach-head{display:flex;flex:none;align-items:center;gap:8px;
+  height:46px;padding:0 10px 0 11px;border-bottom:1px solid var(--border);}
+.attach-title{color:var(--text-1);font-size:13.5px;font-weight:600;}
+.attach-count{display:inline-flex;align-items:center;justify-content:center;
+  min-width:19px;height:19px;padding:0 6px;border-radius:999px;
+  background:var(--primary-soft);color:var(--primary-hover);font-size:11.5px;font-weight:600;}
+.attach-head .spacer{flex:1;}
+.head-icon-btn{display:inline-flex;flex:none;align-items:center;justify-content:center;
+  width:28px;height:28px;min-width:28px;min-height:28px;padding:0;border-radius:6px;
+  background:transparent;color:var(--text-3);cursor:pointer;
+  transition:background-color var(--duration),color var(--duration);}
+.head-icon-btn:hover{background:var(--surface-hover);color:var(--text-1);}
+.head-icon-btn .icon{width:15px;height:15px;}
+.pin-btn{display:inline-flex;flex:none;align-items:center;justify-content:center;
+  width:28px;height:28px;min-width:28px;min-height:28px;padding:0;border-radius:7px;
+  background:transparent;border:0;box-shadow:inset 0 0 0 1px transparent;
+  color:var(--text-3);cursor:pointer;
+  transition:background-color var(--duration),color var(--duration),box-shadow var(--duration);}
+.pin-btn:hover{background:var(--surface-hover);color:var(--text-1);}
+.pin-btn.on{background:var(--primary-soft);box-shadow:inset 0 0 0 1px var(--primary-border);
+  color:var(--primary-hover);}
+.pin-btn .icon{width:15px;height:15px;}
+#btnUpload.upload-btn{display:inline-flex;align-items:center;gap:5px;
+  height:28px;min-height:28px;padding:0 10px;border:0;border-radius:var(--r-sm);
+  background:var(--primary-soft);box-shadow:inset 0 0 0 1px var(--primary-border);
+  color:var(--primary-hover);font-size:12.5px;font-weight:500;cursor:pointer;}
+#btnUpload.upload-btn .icon{width:13px;height:13px;stroke-width:2.2;}
+#btnUpload.upload-btn:hover{background:var(--primary);color:#fff;}
+.divider-v{flex:none;width:1px;height:20px;margin:0 4px;background:var(--border-strong);}
+
+/* 滚动区 */
+.attach-scroll{display:flex;flex:1;flex-direction:column;min-height:0;
+  padding:10px;overflow:auto;overscroll-behavior:contain;}
+
+/* 拖放区（默认 hidden，点「上传」展开） */
+.attach-drop{flex:none;padding:16px 12px;border:1.5px dashed var(--border-strong);
+  border-radius:var(--r-md);color:var(--text-3);cursor:pointer;text-align:center;
+  transition:border-color var(--duration),background-color var(--duration),color var(--duration);}
+.attach-drop:hover{border-color:var(--primary-border);background:var(--primary-soft);color:var(--primary-hover);}
+.dz-icon{display:grid;place-items:center;width:38px;height:38px;margin:0 auto 8px;
+  border-radius:var(--r-sm);background:var(--surface-subtle);color:var(--primary);}
+.dz-icon .icon{width:19px;height:19px;}
+.attach-drop p{margin:0;font-size:12px;line-height:1.7;}
+.attach-drop b{color:var(--text-2);font-weight:500;}
+
+/* 收起后的窄边条 */
+.attach-strip{display:none;flex:0 0 auto;flex-direction:column;align-items:center;gap:12px;
+  width:34px;padding:12px 0;border:1px solid var(--border);border-radius:var(--r-md);
+  background:var(--surface);box-shadow:var(--shadow-card);color:var(--text-3);
+  cursor:pointer;transition:color var(--duration),border-color var(--duration);}
+.attach-strip.show{display:flex;}
+.attach-strip:hover{border-color:var(--primary-border);color:var(--primary-hover);}
+.strip-label{writing-mode:vertical-rl;font-size:12px;letter-spacing:4px;}
+
+/* 文件列表 */
+#fileList{flex:none;margin:0;padding:0;list-style:none;}
+#fileList:empty{display:none;}
+#fileList li.file-item{position:relative;display:flex;align-items:center;gap:10px;
+  padding:9px;border:1px solid var(--border);border-radius:var(--r-sm);
+  background:var(--surface);
+  transition:border-color var(--duration),box-shadow var(--duration);}
+#fileList li.file-item+li.file-item{margin-top:8px;}
+#fileList li.file-item:hover{border-color:var(--primary-border);box-shadow:var(--shadow-card);}
+.fidx{display:none;color:var(--text-3);font-size:12px;}
+.file-icon{display:grid;flex:none;place-items:center;width:36px;height:36px;border-radius:var(--r-sm);}
+.file-icon .icon{width:18px;height:18px;}
+.fi-img{background:#fef3f2;color:#e1564b;}
+.fi-pdf{background:#eff6ff;color:#2563eb;}
+.fi-zip{background:var(--orange-soft);color:var(--orange);}
+.fi-file{background:var(--primary-soft);color:var(--primary);}
+#fileList .fthumb{flex:none;width:36px;height:36px;border-radius:var(--r-sm);
+  object-fit:cover;box-shadow:inset 0 0 0 1px var(--border);cursor:zoom-in;}
+.file-meta{flex:1;min-width:0;}
+#fileList .file-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--text-1);font-size:12.5px;font-weight:500;text-decoration:none;}
+#fileList .file-name:hover{color:var(--primary);text-decoration:underline;}
+.file-sub{margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--text-3);font-size:11.5px;}
+/* 操作按钮浮在行尾：默认透明，hover / 聚焦淡入 */
+.file-actions{position:absolute;top:50%;right:6px;transform:translateY(-50%);
+  display:flex;gap:2px;padding-left:12px;
+  background:linear-gradient(90deg,rgba(255,255,255,0),var(--surface) 34%);
+  border-radius:0 var(--r-sm) var(--r-sm) 0;
+  opacity:0;pointer-events:none;transition:opacity var(--duration);}
+#fileList li:hover .file-actions,#fileList li:focus-within .file-actions{opacity:1;pointer-events:auto;}
+@media (hover:none){
+  .file-actions{position:static;transform:none;padding-left:0;background:none;opacity:1;pointer-events:auto;}
+}
+#fileList .fbtn{display:inline-grid;place-items:center;width:26px;height:26px;
+  border:0;border-radius:6px;background:transparent;color:var(--text-3);cursor:pointer;}
+#fileList .fbtn:hover{background:var(--surface-hover);color:var(--text-1);}
+#fileList .fbtn.del:hover{background:#fef3f2;color:#d92d20;}
+#fileList .fbtn .icon{width:14px;height:14px;}
+.muted{color:var(--text-3);font-size:12px;line-height:1.6;}
+
+/* 响应式（真实窄屏） */
+@media (max-width:1100px){#filesPanel{--filesw:240px;}}
+@media (max-width:900px){
+  #pinBtn,.attach-head .attach-divider{display:none!important;}
+  #filesPanel,#filesPanel.overlay{position:fixed;top:0;right:0;bottom:0;left:auto;
+    z-index:60;width:min(300px,84vw)!important;max-width:none;min-width:0;
+    border-radius:0;border:0;border-left:1px solid var(--border);
+    box-shadow:-8px 0 24px rgba(16,24,40,.15);}
+  #attachStrip{display:none!important;}
+}
+/* mini：面板被拖到极窄时的降级 */
+#filesPanel.mini{padding:6px 4px;}
+#filesPanel.mini .attach-head{height:36px;padding:4px;border-bottom:0;}
+#filesPanel.mini .attach-title,#filesPanel.mini .attach-count,
+#filesPanel.mini #btnUpload,#filesPanel.mini #filesDrop,
+#filesPanel.mini #filesEmpty{display:none;}
+#filesPanel.mini .attach-scroll{padding:4px 2px;overflow-x:hidden;}
+#filesPanel.mini li.file-item{padding:3px;border:0;gap:2px;}
+#filesPanel.mini li.file-item+li.file-item{margin-top:2px;}
+#filesPanel.mini .fidx{display:inline;}
+#filesPanel.mini .file-icon,#filesPanel.mini .fthumb,
+#filesPanel.mini .file-meta,#filesPanel.mini .file-actions{display:none;}
+/* ======================== 【组件】样式 · 止 ======================== */
+
+/* ==================== 【DEMO ONLY】外壳 / 模拟 · 起 ==================== */
+*{box-sizing:border-box;}
+html,body{height:100%;margin:0;}
+body{font-family:"Noto Sans SC",Inter,system-ui,-apple-system,"Microsoft YaHei",sans-serif;
+  color:var(--text-1);background:#f3f4f7;display:flex;flex-direction:column;}
+.demo-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:10px 14px;background:#fff;border-bottom:1px solid var(--border);}
+.demo-top h1{font-size:14px;margin:0 6px 0 0;}
+.demo-top button{padding:6px 12px;border:1px solid var(--border);border-radius:8px;
+  background:#fff;color:var(--text-2);font-size:12.5px;cursor:pointer;}
+.demo-top button:hover{border-color:var(--primary-border);color:var(--primary-hover);}
+.demo-top button.on{background:var(--primary-soft);border-color:var(--primary-border);color:var(--primary-hover);}
+.demo-top .state{margin-left:auto;color:var(--text-3);font-size:12px;}
+#attachToggle{border:1px solid var(--border);border-radius:8px;background:#fff;
+  height:30px;padding:0 10px;color:var(--text-2);font-size:12.5px;cursor:pointer;}
+#attachToggle.active{background:var(--primary-soft);border-color:var(--primary-border);color:var(--primary-hover);}
+.workspace{position:relative;display:flex;flex:1;min-height:0;gap:10px;padding:12px;}
+.fake-main{flex:1;min-width:0;border:1px solid var(--border);border-radius:var(--r-md);
+  background:#fff;box-shadow:var(--shadow-card);overflow:hidden;display:flex;flex-direction:column;}
+.fake-main .bar{height:44px;border-bottom:1px solid var(--border);padding:0 14px;
+  display:flex;align-items:center;color:var(--text-2);font-size:13px;font-weight:600;}
+.fake-main .doc{padding:18px;color:var(--text-2);font-size:13px;line-height:1.9;}
+.divider.h{flex:0 0 6px;width:6px;cursor:default;}
+/* 顶部控制条切换的「模拟窄屏」：镜像 @media(max-width:900px) 里的附件规则 */
+body.demo-narrow #pinBtn,body.demo-narrow .attach-head .attach-divider{display:none!important;}
+body.demo-narrow #filesPanel,body.demo-narrow #filesPanel.overlay{position:fixed;top:0;right:0;bottom:0;left:auto;
+  z-index:60;width:min(300px,84vw)!important;max-width:none;min-width:0;
+  border-radius:0;border:0;border-left:1px solid var(--border);
+  box-shadow:-8px 0 24px rgba(16,24,40,.15);}
+body.demo-narrow #attachStrip{display:none!important;}
+/* ==================== 【DEMO ONLY】外壳 / 模拟 · 止 ==================== */
+</style>
+</head>
+<body>
+
+<!-- 【DEMO ONLY】图标精灵：组件中用到的 9 个线性图标 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="icon-upload" viewBox="0 0 24 24"><path d="M12 16V3M7 8l5-5 5 5M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></symbol>
+  <symbol id="icon-pin" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z"/></symbol>
+  <symbol id="icon-chev-left" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></symbol>
+  <symbol id="icon-chev-right" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></symbol>
+  <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v13M7 11l5 5 5-5M5 21h14"/></symbol>
+  <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></symbol>
+  <symbol id="icon-note" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h8"/></symbol>
+  <symbol id="icon-archive" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v11h16V9M10 13h4"/></symbol>
+</svg>
+
+<!-- 【DEMO ONLY】演示控制条 + 顶栏附件开关 -->
+<div class="demo-top">
+  <h1>附件框组件</h1>
+  <button id="demoNarrow" type="button">模拟窄屏</button>
+  <button id="demoMini" type="button">迷你宽度</button>
+  <button id="attachToggle" type="button">附件</button>
+  <span class="state" id="stateText"></span>
+</div>
+
+<!-- ======================== 【组件】结构 · 起 ======================== -->
+<!-- 说明：真实项目里 workspace / fake-main 是你自己的页面；附件相关的是下面这段 -->
+<div class="workspace" id="ws">
+  <section class="fake-main" aria-label="正文区">
+    <div class="bar">笔记正文（示意区域）</div>
+    <div class="doc">
+      把文件拖进右侧「附件」面板即可上传；点「上传」按钮展开虚线拖放区。
+      顶部「模拟窄屏」可查看抽屉形态，「迷你宽度」可查看 mini 降级。
+    </div>
+  </section>
+
+  <div id="splitH" class="divider h" title="拖动调整附件栏宽度"></div>
+
+  <aside id="filesPanel" aria-label="附件列表">
+    <div class="attach-head">
+      <span class="attach-title">附件</span>
+      <span id="fileCount" class="attach-count" hidden>0</span>
+      <span class="spacer" aria-hidden="true"></span>
+      <button id="btnUpload" type="button" class="upload-btn" title="展开 / 收起拖放区">
+        <svg class="icon" aria-hidden="true"><use href="#icon-upload"></use></svg><span>上传</span>
+      </button>
+      <button id="pinBtn" type="button" class="pin-btn" title="钉住（常驻）/ 取消钉住（浮层）" aria-label="钉住附件面板">
+        <svg class="icon" aria-hidden="true"><use href="#icon-pin"></use></svg>
+      </button>
+      <span class="divider-v attach-divider" aria-hidden="true"></span>
+      <button id="hideBtn" type="button" class="head-icon-btn" title="收起附件面板" aria-label="收起附件面板">
+        <svg class="icon" aria-hidden="true"><use href="#icon-chev-right"></use></svg>
+      </button>
+    </div>
+    <div class="attach-scroll">
+      <div id="filesDrop" class="attach-drop hidden" title="点击选择文件">
+        <div class="dz-icon" aria-hidden="true"><svg class="icon"><use href="#icon-upload"></use></svg></div>
+        <p>将图片、文件拖到此处<br>或 <b>点击上传</b>，支持 Ctrl+V 粘贴截图</p>
+      </div>
+      <ul id="fileList"></ul>
+      <p id="filesEmpty" class="muted">暂无附件。粘贴图片、上传文件或直接把文件拖到这里。</p>
+    </div>
+  </aside>
+
+  <div id="attachScrim" class="scrim" aria-hidden="true"></div>
+
+  <div id="attachStrip" class="attach-strip" title="展开附件面板">
+    <button id="showAttachBtn" type="button" class="head-icon-btn" aria-label="展开附件面板">
+      <svg class="icon" aria-hidden="true"><use href="#icon-chev-left"></use></svg>
+    </button>
+    <span class="strip-label" aria-hidden="true">附件</span>
+  </div>
+</div>
+<!-- ======================== 【组件】结构 · 止 ======================== -->
+
+<script>
+/* ======================== 【组件】脚本 · 起 ======================== */
+const $ = (id) => document.getElementById(id);
+const UI_DEFAULTS = { attachOpen:true, attachPinned:true };
+let uiPrefs = Object.assign({}, UI_DEFAULTS);
+function saveUiPrefs(){ /* 真实项目：localStorage.setItem('sznote-ui', JSON.stringify(uiPrefs)) */ }
+function isNarrow(){
+  // demo-narrow 仅为「模拟窄屏」按钮服务；照抄组件后 body 无此类，等价于只看屏宽
+  return window.innerWidth <= 900 || document.body.classList.contains("demo-narrow");
+}
+
+// 唯一渲染出口：所有交互只改 uiPrefs，再调它
+function applyAttach(){
+  const panel=$("filesPanel"), strip=$("attachStrip"), h=$("splitH"), scrim=$("attachScrim");
+  const narrow=isNarrow(), open=!!uiPrefs.attachOpen;
+  const pinned=!!uiPrefs.attachPinned && !narrow;   // 窄屏永远非钉住
+  panel.classList.toggle("closed",!open);
+  panel.classList.toggle("overlay",open && !pinned);
+  strip.classList.toggle("show",!open);
+  if(scrim) scrim.classList.toggle("show",open && narrow);
+  if(h) h.style.display=(open && pinned)?"":"none";
+  $("pinBtn").classList.toggle("on",pinned);
+  $("attachToggle").classList.toggle("active",open);
+  if(window.__demoState) window.__demoState();
+}
+
+function setupAttachPanel(){
+  const panel=$("filesPanel"), strip=$("attachStrip");
+  if(isNarrow()) uiPrefs.attachOpen=false;
+  $("attachToggle").onclick=()=>{ uiPrefs.attachOpen=!uiPrefs.attachOpen; saveUiPrefs(); applyAttach(); };
+  $("hideBtn").onclick=(e)=>{ e.stopPropagation(); uiPrefs.attachOpen=false; saveUiPrefs(); applyAttach(); };
+  $("showAttachBtn").onclick=(e)=>{ e.stopPropagation(); uiPrefs.attachOpen=true; saveUiPrefs(); applyAttach(); };
+  strip.addEventListener("click",()=>{ uiPrefs.attachOpen=true; saveUiPrefs(); applyAttach(); });
+  $("pinBtn").onclick=(e)=>{
+    e.stopPropagation();
+    uiPrefs.attachPinned=!uiPrefs.attachPinned;
+    if(!uiPrefs.attachPinned) uiPrefs.attachOpen=false;   // 取消钉住即缩回窄条
+    saveUiPrefs(); applyAttach();
+  };
+  // 未钉住浮层：点面板外收起。ignore 列表覆盖所有「面板内 / 开关」元素
+  document.addEventListener("click",(e)=>{
+    if(!uiPrefs.attachOpen || uiPrefs.attachPinned) return;
+    const ignore=[panel,strip,$("attachToggle"),$("pinBtn"),$("showAttachBtn"),$("hideBtn"),$("filesDrop")];
+    if(ignore.some(el=>el && el.contains(e.target))) return;
+    uiPrefs.attachOpen=false; saveUiPrefs(); applyAttach();
+  });
+  const scrim=$("attachScrim");
+  if(scrim) scrim.addEventListener("click",()=>{
+    if(!uiPrefs.attachOpen) return;
+    uiPrefs.attachOpen=false; saveUiPrefs(); applyAttach();
+  });
+  $("filesDrop").onclick=()=>$("fileInput").click();
+  window.addEventListener("resize",applyAttach);
+  applyAttach();
+}
+
+// 文件项渲染（demo 数据驱动，真实项目把 files 换成后端返回）
+function fmtSize(n){ n=Number(n)||0; return n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":(n/1048576).toFixed(1)+" MB"; }
+const IMG_EXT=/\.(png|jpe?g|gif|webp|bmp|svg)$/i, ARCHIVE_EXT=/\.(zip|rar|7z|tar|gz)$/i;
+function fileKind(name){
+  const n=String(name).toLowerCase();
+  if(IMG_EXT.test(n)) return {cls:"fi-img",icon:"icon-image",label:"图片"};
+  if(/\.pdf$/.test(n)) return {cls:"fi-pdf",icon:"icon-note",label:"PDF"};
+  if(ARCHIVE_EXT.test(n)) return {cls:"fi-zip",icon:"icon-archive",label:"压缩包"};
+  const ext=(n.match(/\.([a-z0-9]{1,6})$/)||[])[1];
+  return {cls:"fi-file",icon:"icon-note",label:ext?ext.toUpperCase():"文件"};
+}
+function renderFiles(files){
+  const ul=$("fileList"); ul.innerHTML="";
+  $("filesEmpty").style.display=files.length?"none":"";
+  const cnt=$("fileCount"); if(cnt){cnt.textContent=String(files.length);cnt.hidden=!files.length;}
+  files.forEach((f,i)=>{
+    const kind=fileKind(f.name);
+    const li=document.createElement("li"); li.className="file-item"; li.title=f.name;
+    const idx=document.createElement("span"); idx.className="fidx"; idx.textContent=(i+1)+".";
+    let thumb;
+    if(kind.cls==="fi-img"){
+      thumb=document.createElement("img"); thumb.className="fthumb";
+      thumb.src=f.url; thumb.alt=f.name; thumb.title="点击放大预览";
+      thumb.onclick=()=>window.open(f.url,"_blank");
+    }else{
+      thumb=document.createElement("span"); thumb.className="file-icon "+kind.cls;
+      thumb.innerHTML='<svg class="icon"><use href="#'+kind.icon+'"></use></svg>';
+    }
+    const meta=document.createElement("div"); meta.className="file-meta";
+    const name=document.createElement("a"); name.className="file-name"; name.textContent=f.name;
+    name.href=f.url; name.setAttribute("download",f.name);
+    const sub=document.createElement("div"); sub.className="file-sub";
+    sub.textContent=kind.label+" · "+fmtSize(f.size);
+    meta.append(name,sub);
+    const acts=document.createElement("div"); acts.className="file-actions";
+    const dl=document.createElement("a"); dl.className="fbtn"; dl.href=f.url;
+    dl.setAttribute("download",f.name); dl.title="下载";
+    dl.innerHTML='<svg class="icon"><use href="#icon-download"></use></svg>';
+    const del=document.createElement("button"); del.type="button"; del.className="fbtn del"; del.title="删除";
+    del.innerHTML='<svg class="icon"><use href="#icon-close"></use></svg>';
+    del.onclick=()=>{ if(!confirm("删除附件 "+f.name+"？")) return; files.splice(i,1); renderFiles(files); };
+    acts.append(dl,del);
+    li.append(idx,thumb,meta,acts);
+    ul.append(li);
+  });
+}
+/* ======================== 【组件】脚本 · 止 ======================== */
+
+/* ======================== 【DEMO ONLY】演示逻辑 · 起 ======================== */
+// 图片占位（内联 SVG，纯静态无外部请求）
+const IMG="data:image/svg+xml;charset=utf8,"+encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" fill="#eef0ff"/><text x="40" y="47" font-size="22" text-anchor="middle" fill="#6366f1">IMG</text></svg>');
+const demoFiles=[
+  {name:"界面截图_1209.png", size:248321, url:IMG},
+  {name:"设计文档.pdf",      size:1048576, url:"#"},
+  {name:"源码归档.zip",      size:3670016, url:"#"},
+  {name:"会议记录.txt",      size:2048, url:"#"}
+];
+const BLANK="data:image/svg+xml;charset=utf8,"+encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" fill="#f1f2f4"/><text x="40" y="47" font-size="20" text-anchor="middle" fill="#9aa1ad">FILE</text></svg>');
+$("fileInput") || (function(){ const inp=document.createElement("input");
+  inp.type="file"; inp.id="fileInput"; inp.multiple=true; inp.hidden=true; document.body.append(inp); })();
+$("fileInput").addEventListener("change",(e)=>{
+  for(const f of e.target.files) demoFiles.push({name:f.name,size:f.size,url:URL.createObjectURL(f)});
+  e.target.value=""; $("filesDrop").classList.add("hidden"); renderFiles(demoFiles);
+});
+$("btnUpload").onclick=(e)=>{ e.stopPropagation(); $("filesDrop").classList.toggle("hidden"); };
+const panel=$("filesPanel");
+["dragover","dragenter"].forEach(ev=>panel.addEventListener(ev,e=>{
+  e.preventDefault(); panel.classList.add("dragging"); }));
+["dragleave","drop"].forEach(ev=>panel.addEventListener(ev,e=>{
+  e.preventDefault(); panel.classList.remove("dragging"); }));
+panel.addEventListener("drop",e=>{
+  for(const f of e.dataTransfer.files) demoFiles.push({name:f.name,size:f.size,url:URL.createObjectURL(f)});
+  $("filesDrop").classList.add("hidden"); renderFiles(demoFiles);
+});
+window.__demoState=()=>{
+  const s=isNarrow()?"窄屏抽屉":(uiPrefs.attachPinned?"常驻并排":"临时浮层");
+  $("stateText").textContent="当前："+s+" · "+(uiPrefs.attachOpen?"展开":"收起");
+};
+$("demoNarrow").onclick=(e)=>{
+  e.stopPropagation();   // 控制条不算「面板外部」，避免触发浮层自动收起
+  document.body.classList.toggle("demo-narrow");
+  e.currentTarget.classList.toggle("on",document.body.classList.contains("demo-narrow"));
+  applyAttach();
+};
+$("demoMini").onclick=(e)=>{
+  e.stopPropagation();
+  panel.classList.toggle("mini");
+  e.currentTarget.classList.toggle("on",panel.classList.contains("mini"));
+};
+renderFiles(demoFiles);
+setupAttachPanel();
+/* ======================== 【DEMO ONLY】演示逻辑 · 止 ======================== */
+</script>
+</body>
+</html>

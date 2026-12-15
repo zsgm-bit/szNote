@@ -30,7 +30,11 @@ jobs:
         run: go vet ./...
 
       - name: 编译
-        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/sznote .
+        run: |
+          VERSION=dev
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then VERSION="${GITHUB_REF_NAME}"; fi
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o /tmp/sznote .
+          /tmp/sznote -version
 
       - name: 冒烟测试（写笔记 / 读笔记 / 上传 / 导出 zip / 鉴权）
         run: |
@@ -66,6 +70,19 @@ jobs:
           curl -sf -b /tmp/ck.txt -X PUT http://127.0.0.1:9720/api/ci-note \
             -H 'Content-Type: application/json' -d '{"content":"# 不是标题","plain":true}'
           curl -sf -b /tmp/ck.txt http://127.0.0.1:9720/api/ci-note | grep -q '"plain":true'
+          echo "--- raw 写入：PUT 覆盖 / POST 追加 / 行号操作"
+          curl -sf -b /tmp/ck.txt -X PUT http://127.0.0.1:9720/api/raw-note/raw --data-binary $'a\nb\nc'
+          test "$(curl -sf -b /tmp/ck.txt http://127.0.0.1:9720/api/raw-note/raw)" = "$(printf 'a\nb\nc')"
+          curl -sf -b /tmp/ck.txt -X POST http://127.0.0.1:9720/api/raw-note/raw --data-binary $'\nd'
+          test "$(curl -sf -b /tmp/ck.txt http://127.0.0.1:9720/api/raw-note/raw)" = "$(printf 'a\nb\nc\nd')"
+          curl -sf -b /tmp/ck.txt -X POST 'http://127.0.0.1:9720/api/raw-note/raw?op=replace&line=2' --data-binary 'BEE'
+          test "$(curl -sf -b /tmp/ck.txt http://127.0.0.1:9720/api/raw-note/raw)" = "$(printf 'a\nBEE\nc\nd')"
+          curl -sf -b /tmp/ck.txt -X POST 'http://127.0.0.1:9720/api/raw-note/raw?op=delete&line=3'
+          test "$(curl -sf -b /tmp/ck.txt http://127.0.0.1:9720/api/raw-note/raw)" = "$(printf 'a\nBEE\nd')"
+          echo "--- 行号越界应 400 且正文不变"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/ck.txt -X POST \
+            'http://127.0.0.1:9720/api/raw-note/raw?op=replace&line=99' --data-binary 'x')" = "400"
+          test "$(curl -sf -b /tmp/ck.txt http://127.0.0.1:9720/api/raw-note/raw)" = "$(printf 'a\nBEE\nd')"
           echo "--- 非法有效期应 400"
           test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/ck.txt -X PUT \
             http://127.0.0.1:9720/api/ci-note -H 'Content-Type: application/json' \
@@ -75,6 +92,21 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/ck.txt -X PUT \
             http://127.0.0.1:9720/api/big-note -H 'Content-Type: application/json' \
             --data-binary @/tmp/big.json)" = "413"
+          echo "--- 版本接口（公开，含当前版本与更新开关）"
+          curl -sf http://127.0.0.1:9720/api/version | grep -q '"current"'
+          curl -sf http://127.0.0.1:9720/api/health | grep -q '"renew_by_access":false'
+          echo "--- 到期硬删除：把 created_at 改到 25 小时前，访问即删且附件一并清理"
+          curl -sf -b /tmp/ck.txt -X PUT http://127.0.0.1:9720/api/expire-note \
+            -H 'Content-Type: application/json' -d '{"content":"bye","ttl_hours":24}' > /dev/null
+          curl -sf -b /tmp/ck.txt -F "file=@/tmp/a.txt" http://127.0.0.1:9720/api/expire-note/upload > /dev/null
+          python3 -c "
+          import json, time
+          p='/tmp/szn-data/notes/expire-note/meta.json'
+          m=json.load(open(p)); m['created_at']=int((time.time()-25*3600)*1000)
+          open(p,'w').write(json.dumps(m))
+          "
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/ck.txt http://127.0.0.1:9720/api/expire-note/raw)" = "404"
+          test ! -d /tmp/szn-data/notes/expire-note
           echo "SMOKE OK"
 
   # ---------- 2. 多平台交叉编译 ----------
@@ -106,7 +138,9 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+          VERSION=dev
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then VERSION="${GITHUB_REF_NAME}"; fi
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" \
             -o "dist/sznote_${{ matrix.goos }}_${{ matrix.goarch }}${{ matrix.ext }}" .
 
       - uses: actions/upload-artifact@v4
@@ -157,6 +191,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
 
   # ---------- 4. Tag 自动发版 ----------
   release:

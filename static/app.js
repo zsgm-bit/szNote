@@ -541,6 +541,111 @@ function boot() {
     loadMdLibs();          // 按需加载 Markdown 库，不阻塞内容显示
   }
   refreshAuthAndConfig();
+  checkUpdate(); // 更新检查异步进行，不阻塞首屏；失败静默
+}
+
+/* ---------- 新版本检查 / 一键更新 ---------- */
+let UPDATE = null; // /api/version 结果
+let updateBusy = false;
+
+/* 打开更新弹窗：manual=true 表示用户主动点击，即使没有新版本也显示当前状态 */
+async function openUpdateModal(manual = false) {
+  const mask = $("updateMask");
+  if (!mask || updateBusy) return;
+  mask.classList.remove("hidden");
+  const state = $("updateState"), guide = $("updateGuide"), notes = $("updateNotes");
+  const btn = $("btnDoUpdate");
+  state.textContent = "正在检查更新…";
+  guide.classList.add("hidden");
+  notes.classList.add("hidden");
+  btn.classList.add("hidden");
+  try {
+    UPDATE = await (await fetch("/api/version" + (manual ? "?force=1" : ""), { cache: "no-store" })).json();
+  } catch {
+    state.textContent = "无法连接更新服务器，请稍后重试。";
+    paintUpdateBadge();
+    return;
+  }
+  paintUpdateBadge();
+  if (UPDATE.error) {
+    state.textContent = "检查更新失败：" + UPDATE.error;
+    return;
+  }
+  if (!UPDATE.available) {
+    state.textContent = "当前版本 v" + UPDATE.current + "，已是最新版本。";
+    return;
+  }
+  $("updateTitle").textContent = "发现新版本 v" + UPDATE.latest;
+  state.textContent = "当前版本 v" + UPDATE.current + " → 最新版本 v" + UPDATE.latest;
+  if (UPDATE.notes) {
+    notes.textContent = UPDATE.notes;
+    notes.classList.remove("hidden");
+  }
+  if (UPDATE.self_update) {
+    btn.classList.remove("hidden");
+    guide.textContent = "点击后自动下载、校验并重启服务；未保存的编辑内容请先保存。";
+  } else if (UPDATE.container) {
+    guide.textContent = "容器部署不支持进程内自更新。请在宿主机执行：docker compose pull && docker compose up -d";
+  } else {
+    guide.textContent = "当前部署方式不支持一键更新，请到发布页下载对应平台的文件手动替换。";
+  }
+  guide.classList.remove("hidden");
+}
+
+/* 顶栏 / 首页入口状态：有新版本时显示红点与提示 */
+function paintUpdateBadge() {
+  const b = $("btnUpdate"), home = $("homeUpdate"), ver = $("homeVer");
+  const has = !!(UPDATE && UPDATE.available);
+  if (b) b.classList.toggle("has-update", has);
+  if (b) b.title = has ? "发现新版本 v" + UPDATE.latest + "，点击更新" : "检查新版本";
+  if (home) {
+    home.classList.toggle("hidden", !has);
+    if (ver) ver.textContent = "v" + (UPDATE ? UPDATE.current : "");
+  }
+}
+
+async function checkUpdate() {
+  try {
+    UPDATE = await (await fetch("/api/version", { cache: "no-store" })).json();
+    paintUpdateBadge();
+  } catch { /* 更新检查失败不影响正常使用 */ }
+}
+
+async function doUpdate() {
+  if (updateBusy || !UPDATE || !UPDATE.self_update) return;
+  updateBusy = true;
+  const btn = $("btnDoUpdate"), state = $("updateState"), guide = $("updateGuide");
+  if (btn) btn.disabled = true;
+  if (guide) guide.classList.add("hidden");
+  if (state) state.textContent = "正在下载并校验更新包，随后服务会自动重启…";
+  try {
+    const r = await fetch("/api/update", { method: "POST", headers: { "X-Requested-With": "fetch" } });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.ok === false) {
+      if (state) state.textContent = "更新失败：" + (d.error || "服务器返回 " + r.status);
+      return;
+    }
+    if (d.updated === false) {
+      if (state) state.textContent = d.error || "已经是最新版本。";
+      return;
+    }
+    if (state) state.textContent = "更新包已就绪，服务正在重启。页面将在几秒后自动刷新…";
+    // 轮询 health 等待新进程起来，再刷新页面拿到新的静态资源版本。
+    let tries = 0;
+    const poll = setInterval(async () => {
+      tries++;
+      try {
+        const h = await fetch("/api/health", { cache: "no-store" });
+        if (h.ok && tries > 4) { clearInterval(poll); location.reload(); }
+      } catch { /* 重启期间连接失败属正常 */ }
+      if (tries > 40) clearInterval(poll);
+    }, 1000);
+  } catch (e) {
+    if (state) state.textContent = "更新请求失败：" + e.message;
+  } finally {
+    updateBusy = false;
+    if (btn) btn.disabled = false;
+  }
 }
 
 /* 异步：健康检查 → 会话探测 → 互传配置应用 */
@@ -550,6 +655,20 @@ async function refreshAuthAndConfig() {
     const h = await (await fetch("/api/health")).json();
     HEALTH = h || {};
     if (HEALTH.max_note_mb) MAX_NOTE_MB = HEALTH.max_note_mb;
+    /* 到期口径由服务端下发：默认按创建时间硬到期，打开/下载都不续期；
+       后台打开 renew_by_access 时才回到「无人访问 N 天后删除」。 */
+    const exp = $("homeExpiryText");
+    if (exp) {
+      exp.textContent = HEALTH.renew_by_access
+        ? "无人访问超过有效期后自动删除"
+        : "到期后正文与附件一并自动删除";
+    }
+    const ttl = $("ttlSelect");
+    if (ttl) {
+      ttl.title = HEALTH.renew_by_access
+        ? "无人访问保留时长：到期后正文与附件一并删除"
+        : "保留时长：按创建时间算，到期后正文与附件一并删除";
+    }
     if (HEALTH.auth) {
       // 站点密码已启用：探测会话是否有效（未登录时受保护 API 返回 401）
       const probe = await fetch("/api/" + (slug || "__ping"));
@@ -675,6 +794,7 @@ function setupHome() {
   $("btnOpen").onclick = () => go($("customSlug").value);
   $("customSlug").addEventListener("keydown", (e) => { if (e.key === "Enter") go($("customSlug").value); });
   $("btnRandom").onclick = () => go(randomSlug());
+  $("homeUpdate").onclick = () => openUpdateModal(true);
 }
 
 /* ---------- 编辑器 ---------- */
@@ -700,6 +820,7 @@ function setupEditor() {
     $("filesDrop").classList.toggle("hidden");
   };
   $("btnExport").onclick = exportNote;
+  $("btnUpdate").onclick = () => openUpdateModal(true);
   $("contentTop").onclick = () => $("content").scrollTo({ top: 0, behavior: "smooth" });
   setupContentTop();
   $("btnLock").onclick = () => openPwdModal("manage");
@@ -1201,6 +1322,19 @@ function setupEncodingMenu() {
   document.addEventListener("click", (e) => { if (!menu.contains(e.target)) close(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
 }
+
+/* 更新弹窗的关闭 / 稍后 / 一键更新。放在 boot 之后绑定，首页与编辑器都可复用 */
+function setupUpdateModal() {
+  const mask = $("updateMask");
+  if (!mask) return;
+  const close = () => mask.classList.add("hidden");
+  $("updateClose").onclick = close;
+  $("updateLater").onclick = close;
+  $("btnDoUpdate").onclick = doUpdate;
+  mask.addEventListener("click", (e) => { if (e.target === mask) close(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+}
+setupUpdateModal();
 
 async function exportNote() {
   try {
