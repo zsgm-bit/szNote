@@ -107,6 +107,23 @@ jobs:
           "
           test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/ck.txt http://127.0.0.1:9720/api/expire-note/raw)" = "404"
           test ! -d /tmp/szn-data/notes/expire-note
+          echo "--- CSRF：Fetch Metadata 优先，且反代改写 Host 不误伤同源写入"
+          # 对外域名 note.example.test 与后端 Host 127.0.0.1:9720 不一致，
+          # 但 same-origin 标记应放行（这正是公网反代保存失败的根因）
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/ck.txt -X PUT \
+            http://127.0.0.1:9720/api/csrf-note -H 'Content-Type: application/json' \
+            -H 'Sec-Fetch-Site: same-origin' -H 'Origin: https://note.example.test' \
+            -d '{"content":"ok"}')" = "200"
+          # 明确跨站：即便 Host 一致也拒绝
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/ck.txt -X PUT \
+            http://127.0.0.1:9720/api/csrf-note -H 'Content-Type: application/json' \
+            -H 'Sec-Fetch-Site: cross-site' -H 'Origin: https://evil.example' \
+            -d '{"content":"no"}')" = "403"
+          # 旧浏览器回退：无 Fetch Metadata 时可信反代的 X-Forwarded-Host 参与比对
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/ck.txt -X PUT \
+            http://127.0.0.1:9720/api/csrf-note -H 'Content-Type: application/json' \
+            -H 'Origin: https://note.example.test' -H 'X-Forwarded-Host: note.example.test' \
+            -d '{"content":"ok2"}')" = "200"
           echo "SMOKE OK"
 
   # ---------- 2. 多平台交叉编译 ----------

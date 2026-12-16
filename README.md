@@ -277,6 +277,7 @@ Dockerfile / docker-compose.yml / Makefile
 - 互传提示缺少 PK 文件头：白名单仅放行 zip 且校验 zip 文件头，修改扩展名无效。
 - 互传速率未达预期：`up_kbps` 与 `down_kbps` 为全局共享限速，多用户并发时带宽分摊；内网环境可设为 0 取消限速。
 - 遗忘站点密码：重新生成哈希并填入 `password_hash` 后重启，该操作会吊销全部已登录会话。
+- 公网反代下保存提示「保存失败：已拒绝跨站请求」：这是同源校验把反代改写后的 `Host` 当成了跨站。服务端已优先采用浏览器自带的 `Sec-Fetch-Site` 判断，绝大多数现代浏览器可直接正常保存。若仍被拒，请在反代上透传对外域名：Nginx 追加 `proxy_set_header Host $host;`、`proxy_set_header X-Forwarded-Host $host;` 与 `proxy_set_header X-Forwarded-Proto $scheme;`，并把反代来源 IP 加入配置 `security.trusted_proxies`（默认仅信任 `127.0.0.1`、`::1`）。未走浏览器时（curl/CLI）不带这些头，写入保持兼容。
 
 ## 许可
 

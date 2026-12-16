@@ -2038,8 +2038,15 @@ func validSession(r *http.Request) bool {
 }
 
 // sameOriginOK 拒绝浏览器跨站发起的状态变更（CSRF，安全审计 P2）。
-// 现代浏览器跨站 POST/PUT/DELETE 必带 Origin 或 Sec-Fetch-Site: cross-site；
-// curl / CLI 不带这些头，命令行的 text/plain 写入仍保持兼容。
+//
+// 判定优先级：
+//  1. Fetch Metadata（Sec-Fetch-Site）：浏览器自动生成、页面 JS 无法伪造，且不受
+//     反向代理改写 Host 影响。cross-site 拒绝、same-origin 放行；none/same-site
+//     等继续走第 2 步。
+//  2. Origin ↔ 对外 Host 比对（旧浏览器兼容）：同时接受可信反代声明的
+//     X-Forwarded-Host，避免反代把 Host 改成内网地址导致同源请求被误判为跨站。
+//  3. 两者都没有（curl / CLI）：放行，保持命令行 text/plain 写入兼容。
+//
 // 只读 GET 不受限（附件 <img src> 等跨站引用仍需可用）。
 func sameOriginOK(r *http.Request) bool {
 	switch r.Method {
@@ -2047,15 +2054,42 @@ func sameOriginOK(r *http.Request) bool {
 	default:
 		return true
 	}
-	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+
+	// 1. Fetch Metadata 是首选判据：跨站页面发出的请求被浏览器强制标记 cross-site，
+	//    页面 JS 无法改写该头；同源请求标记 same-origin，不受反代 Host 改写影响。
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+	case "cross-site":
 		return false
+	case "same-origin":
+		return true
 	}
-	if o := r.Header.Get("Origin"); o != "" {
+
+	// 2. 回退：Origin 与对外 Host 比对。
+	if o := strings.TrimSpace(r.Header.Get("Origin")); o != "" {
 		u, err := url.Parse(o)
-		if err != nil || u.Scheme == "" || !strings.EqualFold(u.Host, r.Host) {
+		if err != nil || u.Scheme == "" || u.Host == "" {
 			return false
 		}
+		hosts := []string{r.Host}
+		// 仅当直连来源是受信任反代时才采信 X-Forwarded-Host，防止客户端伪造
+		peer, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			peer = r.RemoteAddr
+		}
+		if ip := net.ParseIP(peer); ip != nil && ipTrusted(ip) {
+			if xfh := strings.TrimSpace(strings.SplitN(r.Header.Get("X-Forwarded-Host"), ",", 2)[0]); xfh != "" {
+				hosts = append(hosts, xfh)
+			}
+		}
+		for _, h := range hosts {
+			if strings.EqualFold(u.Host, strings.TrimSpace(h)) {
+				return true
+			}
+		}
+		return false
 	}
+
+	// 3. curl / CLI 不带 Origin：保持兼容
 	return true
 }
 
